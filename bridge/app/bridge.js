@@ -2710,9 +2710,9 @@ async function createClientAreaWindowVisual(effectiveLayer, rawWindowParam, canv
   };
 }
 
-// 1x1 fully transparent PNG so ls_image.Create succeeds immediately before first browser paint
+// 1x1 fully transparent PNG RGBA(0,0,0,0) so ls_image.Create succeeds immediately before first browser paint
 const TRANSPARENT_1X1_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=',
   'base64'
 );
 
@@ -2724,11 +2724,16 @@ function destroyBrowserSource(clientId) {
   const rec = state.browserWindows.get(clientId);
   if (!rec) return;
   state.browserWindows.delete(clientId);
+  if (rec.captureTimer) {
+    clearInterval(rec.captureTimer);
+    rec.captureTimer = null;
+  }
   if (rec.flushTimer) {
     clearTimeout(rec.flushTimer);
     rec.flushTimer = null;
   }
   rec.pendingPng = null;
+  rec.lastPng = null;
   try {
     if (rec.win && !rec.win.isDestroyed()) {
       rec.win.destroy();
@@ -2891,15 +2896,24 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     });
     const visualId = (res && res.visualId) || null;
     if (visualId) {
+      // Use a hidden off-monitor software-rendered BrowserWindow (offscreen: false) because
+      // Electron's offscreen paint event does not fire when --disable-gpu-compositing is set.
       const win = new BrowserWindow({
+        x: -32000,
+        y: -32000,
         width: bw,
         height: bh,
         show: false,
         frame: false,
         transparent: true,
+        hasShadow: false,
+        resizable: false,
+        skipTaskbar: true,
+        focusable: false,
         backgroundColor: '#00000000',
+        paintWhenInitiallyHidden: true,
         webPreferences: {
-          offscreen: true,
+          offscreen: false,
           partition: 'persist:browser_sources',
           contextIsolation: true,
           nodeIntegration: false,
@@ -2907,44 +2921,51 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           backgroundThrottling: false,
         },
       });
+      try {
+        win.setIgnoreMouseEvents(true);
+      } catch {}
       win.webContents.setUserAgent(
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
       );
-      win.webContents.setFrameRate(bfps);
       win.webContents.setAudioMuted(muted);
       const rec = {
         win,
         visualId,
         slot: 1,
-        lastPaintAt: 0,
-        paintInflight: false,
-        pendingPng: null,
+        captureInflight: false,
+        lastPng: null,
+        captureTimer: null,
         flushTimer: null,
+        pendingPng: null,
         url: validUrl,
       };
       state.browserWindows.set(clientId, rec);
 
-      const minIntervalMs = Math.max(33, Math.floor(1000 / bfps));
-      const flushPng = () => {
-        if (shuttingDown || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
+      const intervalMs = Math.max(50, Math.floor(1000 / Math.min(bfps, 20)));
+      const captureTick = async () => {
+        if (
+          shuttingDown ||
+          rec.captureInflight ||
+          state.browserWindows.get(clientId) !== rec ||
+          !rec.win ||
+          rec.win.isDestroyed()
+        ) {
           return;
         }
-        const png = rec.pendingPng;
-        if (!png || png.length === 0) return;
-        const elapsed = Date.now() - rec.lastPaintAt;
-        if (elapsed < minIntervalMs) {
-          if (!rec.flushTimer) {
-            rec.flushTimer = setTimeout(() => {
-              rec.flushTimer = null;
-              flushPng();
-            }, minIntervalMs - elapsed);
-          }
-          return;
-        }
-        rec.pendingPng = null;
-        rec.lastPaintAt = Date.now();
-        rec.paintInflight = true;
+        rec.captureInflight = true;
         try {
+          const image = await rec.win.webContents.capturePage();
+          if (!image || image.isEmpty()) {
+            return;
+          }
+          const png = image.toPNG();
+          if (!png || png.length === 0) {
+            return;
+          }
+          if (rec.lastPng && rec.lastPng.length === png.length && Buffer.compare(rec.lastPng, png) === 0) {
+            return;
+          }
+          rec.lastPng = png;
           const targetPath = rec.slot === 0 ? slot0 : slot1;
           rec.slot = rec.slot === 0 ? 1 : 0;
           fs.writeFileSync(targetPath, png);
@@ -2953,44 +2974,32 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
             fs.writeFileSync(tmpLatest, png);
             fs.renameSync(tmpLatest, latestPath);
           } catch {}
-          callMediaSdk('ls_image.SetFile', {
+          await callMediaSdk('ls_image.SetFile', {
             visualId: rec.visualId,
             path: targetPath,
-          })
-            .catch(() => {})
-            .finally(() => {
-              rec.paintInflight = false;
-              if (rec.pendingPng && state.browserWindows.get(clientId) === rec) {
-                flushPng();
-              }
-            });
-          return;
-        } catch {}
-        rec.paintInflight = false;
-      };
-
-      const enqueueImageFrame = (image) => {
-        if (shuttingDown || state.browserWindows.get(clientId) !== rec || !image) return;
-        try {
-          const png = image.toPNG();
-          if (png && png.length > 0) {
-            rec.pendingPng = png;
-            flushPng();
-          }
-        } catch {}
+          }).catch(() => {});
+        } catch {
+        } finally {
+          rec.captureInflight = false;
+        }
       };
 
       win.webContents.on('dom-ready', () => {
-        if (customCss && !win.isDestroyed()) {
-          win.webContents.insertCSS(customCss).catch(() => {});
+        if (!win.isDestroyed()) {
+          win.webContents
+            .insertCSS('html, body { background: transparent !important; overflow: hidden !important; }')
+            .catch(() => {});
+          if (customCss) {
+            win.webContents.insertCSS(customCss).catch(() => {});
+          }
+          try {
+            win.showInactive();
+            win.setPosition(-32000, -32000);
+          } catch {}
         }
       });
       win.webContents.on('did-finish-load', () => {
-        if (shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) return;
-        win.webContents
-          .capturePage()
-          .then((img) => enqueueImageFrame(img))
-          .catch(() => {});
+        captureTick().catch(() => {});
       });
       win.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
         if (code === -3) return;
@@ -3000,9 +3009,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           message: `Browser source load failed (${code}: ${desc}) for ${failedUrl || validUrl}`,
         });
       });
-      win.webContents.on('paint', (_evt, _dirty, image) => {
-        enqueueImageFrame(image);
-      });
+      rec.captureTimer = setInterval(() => {
+        captureTick().catch(() => {});
+      }, intervalMs);
       win.loadURL(validUrl).catch(() => {});
     }
 
