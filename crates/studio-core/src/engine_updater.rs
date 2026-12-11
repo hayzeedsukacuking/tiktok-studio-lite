@@ -760,8 +760,8 @@ fn fetch_nsis_md5_manifest(
 
 #[cfg(target_os = "windows")]
 mod winhttp_client {
+    use crate::win32_util::wide_null_str;
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
 
     type HInternet = *mut c_void;
     type Bool = i32;
@@ -847,18 +847,14 @@ mod winhttp_client {
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid non-null WinHTTP handle (`WinHttpOpen`,
+                // `WinHttpConnect`, or `WinHttpOpenRequest`) exclusively owned by `OwnedHandle`
+                // and closed exactly once on drop in reverse acquisition order.
                 unsafe {
                     let _ = WinHttpCloseHandle(self.0);
                 }
             }
         }
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     }
 
     fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
@@ -891,7 +887,10 @@ mod winhttp_client {
         mut on_chunk: impl FnMut(usize),
     ) -> Result<(u32, Vec<u8>), String> {
         let (host, port, path) = parse_https_url(url)?;
-        let ua = to_wide("TikTok LIVE Studio/1.41.2");
+        let ua = wide_null_str("TikTok LIVE Studio/1.41.2");
+        // SAFETY: `ua` is a valid NUL-terminated UTF-16 string; null proxy strings are permitted
+        // by `WinHttpOpen` for `AUTOMATIC_PROXY`/`DEFAULT_PROXY`; returned handle is checked for
+        // null before `WinHttpSetTimeouts` and wrapped in `OwnedHandle`.
         let session = unsafe {
             let mut h = WinHttpOpen(
                 ua.as_ptr(),
@@ -916,7 +915,9 @@ mod winhttp_client {
             OwnedHandle(h)
         };
 
-        let host_w = to_wide(&host);
+        let host_w = wide_null_str(&host);
+        // SAFETY: `session.0` is a live WinHTTP session handle and `host_w` is NUL-terminated
+        // UTF-16; returned connection handle is checked for null and owned by `OwnedHandle`.
         let conn = unsafe {
             let h = WinHttpConnect(session.0, host_w.as_ptr(), port, 0);
             if h.is_null() {
@@ -925,8 +926,11 @@ mod winhttp_client {
             OwnedHandle(h)
         };
 
-        let verb_w = to_wide("GET");
-        let path_w = to_wide(&path);
+        let verb_w = wide_null_str("GET");
+        let path_w = wide_null_str(&path);
+        // SAFETY: `conn.0` is a live WinHTTP connection handle (outliving `req` due to drop order),
+        // `verb_w` and `path_w` are NUL-terminated UTF-16, and optional version/referrer/accept
+        // pointers are null as allowed by `WinHttpOpenRequest`.
         let req = unsafe {
             let h = WinHttpOpenRequest(
                 conn.0,
@@ -944,7 +948,9 @@ mod winhttp_client {
         };
 
         if let Some((start, end_inc)) = range {
-            let hdr = to_wide(&format!("Range: bytes={start}-{end_inc}\r\n"));
+            let hdr = wide_null_str(&format!("Range: bytes={start}-{end_inc}\r\n"));
+            // SAFETY: `req.0` is a valid open request handle, `hdr` is NUL-terminated UTF-16, and
+            // `u32::MAX` tells `WinHttpAddRequestHeaders` to measure length to the NUL terminator.
             unsafe {
                 let _ = WinHttpAddRequestHeaders(
                     req.0,
@@ -955,6 +961,8 @@ mod winhttp_client {
             }
         }
 
+        // SAFETY: `req.0` is a valid open request handle; null/zero optional body pointers are
+        // valid for GET requests with no request body.
         unsafe {
             if WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
                 return Err(format!("WinHttpSendRequest failed for {host}"));
@@ -966,6 +974,8 @@ mod winhttp_client {
 
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `WINHTTP_QUERY_FLAG_NUMBER` writes a 4-byte `DWORD` into `status`, and
+        // `status_len` matches `size_of::<u32>()`.
         unsafe {
             let _ = WinHttpQueryHeaders(
                 req.0,
@@ -988,6 +998,7 @@ mod winhttp_client {
                 return Err("Download cancelled".into());
             }
             let mut avail: u32 = 0;
+            // SAFETY: `req.0` has received response headers and `&mut avail` is a valid `u32` out-param.
             if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
                 return Err("WinHttpQueryDataAvailable failed".into());
             }
@@ -996,6 +1007,8 @@ mod winhttp_client {
             }
             let to_read = (avail as usize).min(scratch.len()) as u32;
             let mut read_now: u32 = 0;
+            // SAFETY: `to_read <= scratch.len()` guarantees `scratch` has sufficient writable
+            // capacity for `WinHttpReadData`, and `&mut read_now` is a valid `u32` out-param.
             if unsafe {
                 WinHttpReadData(
                     req.0,
@@ -1336,6 +1349,10 @@ pub fn install_or_update_engine_from_cdn(
             let rel_off = (entry_abs - batch.abs_start) as usize;
             let file_bytes =
                 extract_and_verify_nsis_entry(&chunk, rel_off, f.comp_span, &f.rel_path)?;
+            // MD5 against the in-archive `md5.json` catches transport/decompression corruption,
+            // NOT publisher forgery (an attacker controlling the archive can regenerate `md5.json`).
+            // Cryptographic authenticity of all staged `.exe`/`.dll` binaries is enforced via
+            // Windows Authenticode right after extraction, BEFORE any binary is executed or committed.
             md5_manifest.verify_file_bytes(&f.rel_path, &file_bytes)?;
 
             let dst = if f.temp_only {
@@ -1362,6 +1379,19 @@ pub fn install_or_update_engine_from_cdn(
             files_total,
         });
     }
+
+    // 3b. Verify Windows Authenticode signatures fail-closed on EVERY staged `.exe` and `.dll`
+    // BEFORE running `TikTok LIVE Studio.exe` to extract the protobuf schema or committing into
+    // `.runtime`. On any failure, `staging_guard` deletes `.runtime_staging` automatically and
+    // leaves the existing valid `.runtime` untouched.
+    on_progress(EngineDownloadProgress {
+        stage: "Verifying digital signatures (Authenticode)...".into(),
+        downloaded_bytes: total_batch_bytes,
+        total_bytes: total_batch_bytes,
+        files_done,
+        files_total,
+    });
+    crate::authenticode::verify_staged_directory_authenticode(&staging_dir, true)?;
 
     // 4. Populate headless bridge app & extract MediaSDK protobuf schema from temp main-bundle.js
     on_progress(EngineDownloadProgress {
@@ -1622,18 +1652,33 @@ pub fn install_mobile_casting_from_cdn(
             let rel_off = (entry_abs - batch.abs_start) as usize;
             let file_bytes =
                 extract_and_verify_nsis_entry(&chunk, rel_off, f.comp_span, &f.rel_path)?;
+            // MD5 against the in-archive `md5.json` catches transport/decompression corruption,
+            // NOT publisher forgery (an attacker controlling the archive can regenerate `md5.json`).
+            // Cryptographic authenticity of all staged `.exe`/`.dll` binaries is enforced via
+            // Windows Authenticode right after extraction, BEFORE any binary is executed or committed.
             md5_manifest.verify_file_bytes(&f.rel_path, &file_bytes)?;
             verified_files.push((f.rel_path.clone(), file_bytes));
             files_done += 1;
         }
     }
 
-    // All Mobile Casting files passed NSIS size + MD5 verification; commit atomically via `*.tmp`
-    // and verify MD5 of any locked existing DLL before allowing it to stay.
+    // Verify Windows Authenticode signatures fail-closed on EVERY `.exe` and `.dll` in the
+    // Mobile Casting payload BEFORE committing any file into `.runtime`.
+    on_progress(EngineDownloadProgress {
+        stage: "Verifying Mobile Casting digital signatures...".into(),
+        downloaded_bytes: total_batch_bytes,
+        total_bytes: total_batch_bytes,
+        files_done,
+        files_total,
+    });
+    let usb_driver_signer = verify_mobile_cast_binaries_authenticode(&verified_files)?;
+
+    // All Mobile Casting files passed NSIS size + MD5 + Authenticode verification; commit
+    // atomically via `*.tmp` and verify MD5 of any locked existing DLL before allowing it to stay.
     commit_verified_mobile_cast_files(&runtime_dir, &verified_files, &md5_manifest)?;
 
-    // Record per-file MD5 hashes and the USB driver's Authenticode signer thumbprint before
-    // parking zadig*.exe as `.disabled`, so on-demand driver launches verify offline without
+    // Record per-file MD5 hashes and the already-verified USB driver Authenticode signer thumbprint
+    // before parking zadig*.exe as `.disabled`, so on-demand driver launches verify offline without
     // re-fetching from the network.
     let mut file_hashes = serde_json::Map::with_capacity(verified_files.len());
     let mut usb_driver_rel_path: Option<String> = None;
@@ -1648,10 +1693,6 @@ pub fn install_mobile_casting_from_cdn(
         }
         file_hashes.insert(norm, Value::String(hash));
     }
-    let usb_driver_signer = usb_driver_rel_path.as_deref().and_then(|rel| {
-        let exe_path = runtime_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        query_authenticode_signer_thumbprint(&exe_path).ok()
-    });
 
     // Park zadig*.exe as `.disabled` so castmate.dll does not prompt Windows UAC on every launch.
     // Users can run the USB driver installer once on demand via `run_mobile_cast_usb_driver_once`.
@@ -1677,6 +1718,70 @@ pub fn install_mobile_casting_from_cdn(
         files_total,
     });
     Ok(files_done)
+}
+
+/// Verifies Windows Authenticode signatures fail-closed on every `.exe` and `.dll` in a
+/// downloaded Mobile Casting payload before committing any file into `.runtime`.
+///
+/// Why MD5 alone is not enough: `md5.json` comes from the same NSIS installer archive, so MD5 only
+/// detects accidental corruption. Authenticode proves cryptographic publisher trust via Windows
+/// `WinVerifyTrust`. Non-`wired/` binaries (`acast.dll`, `castmate.dll`,
+/// `bytelink_visual_source.dll`) must additionally match the TikTok/ByteDance/Microsoft publisher
+/// allowlist; third-party USB helpers under `sdk/lib/wired/` (such as `zadig*.exe`) must pass full
+/// Windows Authenticode verification, and `zadig*.exe`'s verified leaf thumbprint is returned for
+/// offline pinning in `.mobile_cast_installed`.
+pub fn verify_mobile_cast_binaries_authenticode(
+    verified_files: &[(String, Vec<u8>)],
+) -> Result<Option<String>, String> {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_dir =
+        std::env::temp_dir().join(format!("ttl_mc_auth_{}_{}", std::process::id(), unique));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed creating Mobile Casting Authenticode temp dir: {e}"))?;
+    let _guard = StagingDirGuard::new(temp_dir.clone());
+
+    let mut checked = 0usize;
+    let mut zadig_thumbprint: Option<String> = None;
+
+    for (rel_path, file_bytes) in verified_files {
+        let norm = normalize_manifest_rel_path(rel_path);
+        let rel_as_path = Path::new(&norm);
+        if !crate::authenticode::is_authenticode_target_binary(rel_as_path) {
+            continue;
+        }
+        let tmp_file = temp_dir.join(norm.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = tmp_file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating temp dir for '{norm}': {e}"))?;
+        }
+        std::fs::write(&tmp_file, file_bytes)
+            .map_err(|e| format!("Failed staging '{norm}' for Authenticode check: {e}"))?;
+
+        let info = crate::authenticode::verify_file_authenticode(&tmp_file)
+            .map_err(|e| format!("Mobile Casting Authenticode check failed for '{norm}': {e}"))?;
+
+        let is_wired_helper = norm.starts_with("resources/app/electron/sdk/lib/wired/");
+        if !is_wired_helper && !crate::authenticode::is_trusted_engine_signer(&info.subject) {
+            return Err(format!(
+                "Mobile Casting Authenticode check rejected untrusted publisher for '{norm}': '{}'",
+                info.subject
+            ));
+        }
+        if is_wired_helper && norm.contains("zadig") && norm.ends_with(".exe") {
+            zadig_thumbprint = Some(info.thumbprint);
+        }
+        checked += 1;
+    }
+
+    if checked == 0 {
+        return Err(
+            "Mobile Casting Authenticode check failed: payload contains no .exe/.dll binaries"
+                .into(),
+        );
+    }
+    Ok(zadig_thumbprint)
 }
 
 /// Commits verified Mobile Casting files atomically into `runtime_dir`:
@@ -1838,32 +1943,13 @@ pub fn windows_powershell_exe() -> PathBuf {
         .join("powershell.exe")
 }
 
-/// Queries the Windows Authenticode signature of `exe_path` via `Get-AuthenticodeSignature`.
-/// Returns the uppercase hex signer certificate thumbprint only when `Status -eq 'Valid'`.
+/// Verifies the Windows Authenticode signature of `exe_path` natively via `WinVerifyTrust` and
+/// returns its uppercase SHA-1 signer certificate thumbprint only when cryptographically valid.
 #[cfg(target_os = "windows")]
 fn query_authenticode_signer_thumbprint(exe_path: &Path) -> Result<String, String> {
-    let esc = exe_path.to_string_lossy().replace('\'', "''");
-    let ps = format!(
-        "$sig = Get-AuthenticodeSignature -LiteralPath '{esc}'; \
-         if ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate -and $sig.SignerCertificate.Thumbprint) {{ \
-           Write-Output $sig.SignerCertificate.Thumbprint \
-         }} else {{ exit 2 }}"
-    );
-    let mut cmd = Command::new(windows_powershell_exe());
-    crate::hide_console_window(&mut cmd);
-    let output = cmd
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    let info = crate::authenticode::verify_file_authenticode(exe_path)
         .map_err(|_| USB_DRIVER_INTEGRITY_ERR.to_string())?;
-    if !output.status.success() {
-        return Err(USB_DRIVER_INTEGRITY_ERR.into());
-    }
-    let thumb = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .to_ascii_uppercase();
+    let thumb = info.thumbprint.trim().to_ascii_uppercase();
     if thumb.len() < 32 || !thumb.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(USB_DRIVER_INTEGRITY_ERR.into());
     }
@@ -2627,5 +2713,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mobile_cast_authenticode_accepts_signed_windows_binary_and_fails_closed_on_unsigned() {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let kernel32_bytes = std::fs::read(sys_root.join("System32").join("kernel32.dll"))
+            .expect("read Windows kernel32.dll");
+
+        // 1. Valid Microsoft-signed binary passes Authenticode + publisher allowlist
+        let good_payload = vec![(
+            "resources/app/electron/sdk/lib/acast.dll".to_string(),
+            kernel32_bytes.clone(),
+        )];
+        let thumb = verify_mobile_cast_binaries_authenticode(&good_payload)
+            .expect("valid signed binary should pass Mobile Casting Authenticode check");
+        assert!(thumb.is_none());
+
+        // 2. Signed wired zadig.exe records its verified thumbprint
+        let zadig_payload = vec![(
+            "resources/app/electron/sdk/lib/wired/zadig.exe".to_string(),
+            kernel32_bytes,
+        )];
+        let zadig_thumb = verify_mobile_cast_binaries_authenticode(&zadig_payload)
+            .expect("signed wired exe should return verified thumbprint");
+        assert_eq!(zadig_thumb.as_deref().map(str::len), Some(40));
+
+        // 3. Unsigned or tampered DLL fails closed before commit
+        let bad_payload = vec![(
+            "resources/app/electron/sdk/lib/acast.dll".to_string(),
+            b"MZ-unsigned-trojan-dll".to_vec(),
+        )];
+        let err = verify_mobile_cast_binaries_authenticode(&bad_payload)
+            .expect_err("unsigned DLL must fail closed");
+        assert!(err.contains("Authenticode check failed"), "{err}");
+
+        // 4. Empty payload with no PE binaries fails closed
+        let empty_err = verify_mobile_cast_binaries_authenticode(&[(
+            "resources/app/readme.txt".to_string(),
+            b"hello".to_vec(),
+        )])
+        .expect_err("payload without binaries must fail closed");
+        assert!(empty_err.contains("no .exe/.dll"), "{empty_err}");
     }
 }

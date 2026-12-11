@@ -803,7 +803,6 @@ mod win32_gdi {
         fn GetCurrentThread() -> isize;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: Bool, dw_process_id: u32)
         -> isize;
-        fn CloseHandle(h_object: isize) -> Bool;
         fn QueryFullProcessImageNameW(
             h_process: isize,
             dw_flags: u32,
@@ -922,13 +921,35 @@ mod win32_gdi {
         ) -> Bool;
     }
 
+    struct ScreenDcGuard(Hdc);
+    impl ScreenDcGuard {
+        fn acquire() -> Option<Self> {
+            // SAFETY: `GetDC(0)` acquires the desktop display DC or returns 0; non-zero handles
+            // are released exactly once via `ReleaseDC(0, self.0)` in `Drop`.
+            let hdc = unsafe { GetDC(0) };
+            (hdc != 0).then_some(Self(hdc))
+        }
+    }
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid screen DC returned by `GetDC(0)` and not yet released.
+            unsafe {
+                ReleaseDC(0, self.0);
+            }
+        }
+    }
+
     pub fn enable_process_dpi_awareness() {
+        // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a documented Win32 pseudo-handle
+        // constant; calling `SetProcessDpiAwarenessContext` at startup has no pointer preconditions.
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
     }
 
     pub fn attach_parent_console_if_needed() {
+        // SAFETY: `STD_OUTPUT_HANDLE` and `ATTACH_PARENT_PROCESS` are constant Win32 sentinels;
+        // `GetFileType` is only called after ruling out `0` and `INVALID_HANDLE_VALUE` (`-1`).
         unsafe {
             let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
             if stdout == 0 || stdout == -1 || GetFileType(stdout) == FILE_TYPE_UNKNOWN {
@@ -944,12 +965,9 @@ mod win32_gdi {
 
     impl OwnedIconPair {
         pub fn load_from_ico(ico_path: &std::path::Path) -> Option<Self> {
-            use std::os::windows::ffi::OsStrExt;
-            let wide: Vec<u16> = ico_path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide = studio_core::win32_util::wide_null_path(ico_path);
+            // SAFETY: `wide` is NUL-terminated UTF-16; `LoadImageW(..., LR_LOADFROMFILE)` with a
+            // null module handle returns owned `HICON` handles that `Drop` releases via `DestroyIcon`.
             unsafe {
                 let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
                 let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
@@ -975,6 +993,9 @@ mod win32_gdi {
             }
 
             unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+                // SAFETY: `EnumWindows` invokes `enum_proc` synchronously on the caller's thread
+                // with `lparam` pointing to the live stack `ApplyCtx` in `apply_to_window_titled`.
+                // `buf` has capacity 256 UTF-16 code units matching the count passed to `GetWindowTextW`.
                 unsafe {
                     let ctx = &mut *(lparam as *mut ApplyCtx);
                     let mut win_pid: u32 = 0;
@@ -1000,6 +1021,8 @@ mod win32_gdi {
             }
 
             let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+            // SAFETY: `ctx` stays alive on this stack frame for the entire synchronous `EnumWindows`
+            // traversal, and `self.small`/`self.big` remain valid `HICON` handles while `&self` lives.
             unsafe {
                 let mut ctx = ApplyCtx {
                     pid: GetCurrentProcessId(),
@@ -1036,6 +1059,9 @@ mod win32_gdi {
         }
 
         unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+            // SAFETY: `EnumWindows` invokes `enum_proc` synchronously with `lparam` pointing to the
+            // live stack `LayerCtx`; `buf` has 256 UTF-16 code units for `GetWindowTextW`, and
+            // layered-window calls only target visible top-level HWNDs owned by this process.
             unsafe {
                 let ctx = &mut *(lparam as *mut LayerCtx);
                 let mut win_pid: u32 = 0;
@@ -1068,6 +1094,7 @@ mod win32_gdi {
         let active = enabled && (clamped_pct < 100 || clear_bg);
         let alpha = ((clamped_pct as u32 * 255 + 50) / 100).clamp(64, 255) as u8;
         let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        // SAFETY: `ctx` lives on the current stack frame for the entire synchronous `EnumWindows` call.
         unsafe {
             let mut ctx = LayerCtx {
                 pid: GetCurrentProcessId(),
@@ -1084,6 +1111,8 @@ mod win32_gdi {
 
     impl Drop for OwnedIconPair {
         fn drop(&mut self) {
+            // SAFETY: Non-zero `small`/`big` handles were created by `LoadImageW(..., LR_LOADFROMFILE)`
+            // and are destroyed exactly once when `OwnedIconPair` drops.
             unsafe {
                 if self.small != 0 {
                     let _ = DestroyIcon(self.small);
@@ -1101,6 +1130,8 @@ mod win32_gdi {
 
     impl ThreadDpiGuard {
         fn enter() -> Self {
+            // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a documented pseudo-handle
+            // constant; `SetThreadDpiAwarenessContext` returns the prior context to restore in `Drop`.
             let prev =
                 unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
             Self { prev }
@@ -1110,6 +1141,7 @@ mod win32_gdi {
     impl Drop for ThreadDpiGuard {
         fn drop(&mut self) {
             if self.prev != 0 {
+                // SAFETY: `self.prev` was returned by `SetThreadDpiAwarenessContext` on this thread.
                 unsafe {
                     let _ = SetThreadDpiAwarenessContext(self.prev);
                 }
@@ -1137,21 +1169,31 @@ mod win32_gdi {
     }
 
     pub fn trim_process_working_set() {
+        // SAFETY: `GetCurrentProcess()` returns the current-process pseudo-handle and
+        // `(usize::MAX, usize::MAX)` is the documented sentinel telling Windows to trim working set.
         unsafe {
             let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
         }
     }
 
     pub fn begin_1ms_timer_period() -> bool {
+        // SAFETY: `timeBeginPeriod(1)` takes a plain integer millisecond resolution with no pointers;
+        // matched with `end_1ms_timer_period` via `WinMultimediaTimerGuard`.
         unsafe { timeBeginPeriod(1) == TIMERR_NOERROR }
     }
 
     pub fn end_1ms_timer_period() {
+        // SAFETY: Paired with a successful `begin_1ms_timer_period()` call for the same 1 ms period.
         unsafe {
             let _ = timeEndPeriod(1);
         }
     }
 
+    /// Disables Windows EcoQoS power throttling on `h_proc`.
+    ///
+    /// # Safety
+    /// `h_proc` must be a valid Windows process handle (or `GetCurrentProcess()` pseudo-handle)
+    /// granted `PROCESS_SET_INFORMATION`.
     unsafe fn disable_eco_qos_for_handle(h_proc: isize) -> bool {
         let state = ProcessPowerThrottlingState {
             version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -1159,6 +1201,8 @@ mod win32_gdi {
                 | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
             state_mask: 0,
         };
+        // SAFETY: Caller guarantees `h_proc` is a valid process handle; `state` is a valid
+        // `#[repr(C)]` `PROCESS_POWER_THROTTLING_STATE` with matching byte size.
         let ok = unsafe {
             SetProcessInformation(
                 h_proc,
@@ -1176,6 +1220,7 @@ mod win32_gdi {
             control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             state_mask: 0,
         };
+        // SAFETY: Same invariants as above for the fallback `ProcessPowerThrottlingState` struct.
         unsafe {
             SetProcessInformation(
                 h_proc,
@@ -1187,6 +1232,8 @@ mod win32_gdi {
     }
 
     pub fn disable_current_process_eco_qos() -> bool {
+        // SAFETY: `GetCurrentProcess()` returns the always-valid current-process pseudo-handle
+        // with full `PROCESS_SET_INFORMATION` access to itself.
         unsafe { disable_eco_qos_for_handle(GetCurrentProcess()) }
     }
 
@@ -1196,23 +1243,36 @@ mod win32_gdi {
             if pid == 0 {
                 continue;
             }
-            unsafe {
-                let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
-                if h == 0 {
-                    continue;
-                }
-                let qos_ok = disable_eco_qos_for_handle(h);
-                let prio_ok = SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS) != 0;
-                let _ = CloseHandle(h);
-                if qos_ok || prio_ok {
-                    updated += 1;
-                }
+            // SAFETY: `OpenProcess` returns 0 on failure or an owned process handle with
+            // `PROCESS_SET_INFORMATION`, wrapped immediately in `OwnedKernelHandle` for RAII close.
+            let Some(handle) = (unsafe {
+                studio_core::win32_util::OwnedKernelHandle::from_raw(OpenProcess(
+                    PROCESS_SET_INFORMATION,
+                    0,
+                    pid,
+                )
+                    as *mut c_void)
+            }) else {
+                continue;
+            };
+            let h = handle.as_raw() as isize;
+            // SAFETY: `h` is a live process handle opened with `PROCESS_SET_INFORMATION` above.
+            let (qos_ok, prio_ok) = unsafe {
+                (
+                    disable_eco_qos_for_handle(h),
+                    SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS) != 0,
+                )
+            };
+            if qos_ok || prio_ok {
+                updated += 1;
             }
         }
         updated
     }
 
     pub fn set_current_thread_below_normal() {
+        // SAFETY: `GetCurrentThread()` returns the current-thread pseudo-handle and
+        // `THREAD_PRIORITY_BELOW_NORMAL` is a documented Win32 thread priority constant.
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
@@ -1232,25 +1292,33 @@ mod win32_gdi {
         if pid == 0 {
             return String::new();
         }
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h == 0 {
-                return String::new();
-            }
-            let mut buf = [0u16; 512];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
-            let _ = CloseHandle(h);
-            if ok == 0 || len == 0 {
-                return String::new();
-            }
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
+        // SAFETY: `OpenProcess` returns 0 on failure or a valid handle with
+        // `PROCESS_QUERY_LIMITED_INFORMATION`, transferred directly to `OwnedKernelHandle`.
+        let Some(handle) = (unsafe {
+            studio_core::win32_util::OwnedKernelHandle::from_raw(OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            ) as *mut c_void)
+        }) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: `handle` is live with `PROCESS_QUERY_LIMITED_INFORMATION` and `buf` has writable
+        // capacity `len` UTF-16 code units; on success Windows writes at most `buf.len()` units.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle.as_raw() as isize, 0, buf.as_mut_ptr(), &mut len)
+        };
+        if ok == 0 || len == 0 || (len as usize) > buf.len() {
+            return String::new();
         }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
     }
 
     pub fn enumerate_live_desktop_windows() -> Vec<Win32DesktopWindow> {
@@ -1260,6 +1328,9 @@ mod win32_gdi {
         }
 
         unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+            // SAFETY: `EnumWindows` calls `enum_proc` synchronously on the caller's thread with
+            // `lparam` pointing to the live stack `EnumCtx`. All output buffers (`cloaked`,
+            // `title_buf`, `cls_buf`, `rc`) are properly sized and aligned for their Win32 calls.
             unsafe {
                 let ctx = &mut *(lparam as *mut EnumCtx);
                 if IsWindowVisible(hwnd) == 0 {
@@ -1346,10 +1417,14 @@ mod win32_gdi {
             }
         }
 
+        // SAFETY: `GetCurrentProcessId` is a pure Win32 process-ID query with no preconditions.
+        let self_pid = unsafe { GetCurrentProcessId() };
         let mut ctx = EnumCtx {
-            self_pid: unsafe { GetCurrentProcessId() },
+            self_pid,
             out: Vec::new(),
         };
+        // SAFETY: `ctx` remains alive on this stack frame for the entire synchronous `EnumWindows`
+        // callback sequence.
         unsafe {
             let _ = EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
         }
@@ -1386,6 +1461,9 @@ mod win32_gdi {
 
     impl GdiScratchDib {
         pub fn release(&mut self) {
+            // SAFETY: Non-zero handles were allocated by `CreateCompatibleDC`/`CreateDIBSection`
+            // in `ensure()`. We restore `old_obj` before deleting `dib` and `mem_dc`, then zero
+            // every handle so `release()` is idempotent across repeated calls and `Drop`.
             unsafe {
                 if self.mem_dc != 0 {
                     if self.old_obj != 0 {
@@ -1429,6 +1507,9 @@ mod win32_gdi {
                 return Some((self.mem_dc, self.bits, len));
             }
             self.release();
+            // SAFETY: `screen_dc` is a live display DC borrowed from `ScreenDcGuard`; `bmi`
+            // describes a positive top-down 32-bpp DIB (`width > 0`, `height > 0`), and on success
+            // `bits_ptr` points to `width * height * 4` bytes valid until `self.release()`/`Drop`.
             unsafe {
                 let mem_dc = CreateCompatibleDC(screen_dc);
                 if mem_dc == 0 {
@@ -1489,6 +1570,10 @@ mod win32_gdi {
         out
     }
 
+    /// Copies or scales a rectangle from `src_dc` into `dst.0`.
+    ///
+    /// # Safety
+    /// Both `dst.0` and `src_dc` must be live GDI device contexts valid for the call duration.
     unsafe fn blt_exact_or_scaled(
         dst: (Hdc, i32, i32),
         src_dc: Hdc,
@@ -1497,6 +1582,7 @@ mod win32_gdi {
     ) -> Bool {
         let (dst_dc, dst_w, dst_h) = dst;
         let (src_x, src_y, src_w, src_h) = src_rect;
+        // SAFETY: Caller guarantees `dst_dc` and `src_dc` are valid live GDI DCs.
         unsafe {
             if src_w == dst_w && src_h == dst_h {
                 BitBlt(dst_dc, 0, 0, dst_w, dst_h, src_dc, src_x, src_y, SRCCOPY)
@@ -1533,29 +1619,31 @@ mod win32_gdi {
             return false;
         }
         let _dpi_guard = ThreadDpiGuard::enter();
+        let Some(screen_dc) = ScreenDcGuard::acquire() else {
+            return false;
+        };
+        // SAFETY: `screen_dc.0` is a live desktop DC guarded by `ScreenDcGuard`; `scratch.ensure`
+        // keeps `mem_dc` and `bits_ptr` (`byte_len` bytes) alive while `scratch` is mutably borrowed
+        // and not resized until after `on_bgra` returns.
         unsafe {
-            let screen_dc = GetDC(0);
-            if screen_dc == 0 {
-                return false;
-            }
-            let horz_res = GetDeviceCaps(screen_dc, HORZRES);
-            let vert_res = GetDeviceCaps(screen_dc, VERTRES);
-            let desk_horz = GetDeviceCaps(screen_dc, DESKTOPHORZRES);
-            let desk_vert = GetDeviceCaps(screen_dc, DESKTOPVERTRES);
+            let horz_res = GetDeviceCaps(screen_dc.0, HORZRES);
+            let vert_res = GetDeviceCaps(screen_dc.0, VERTRES);
+            let desk_horz = GetDeviceCaps(screen_dc.0, DESKTOPHORZRES);
+            let desk_vert = GetDeviceCaps(screen_dc.0, DESKTOPVERTRES);
             let (eff_x, eff_y, eff_w, eff_h) = super::map_source_rect_for_dc_dpi(
                 (src_x, src_y, src_w, src_h),
                 (horz_res, vert_res),
                 (desk_horz, desk_vert),
             );
 
-            let Some((mem_dc, bits_ptr, byte_len)) = scratch.ensure(screen_dc, dst_w, dst_h) else {
-                ReleaseDC(0, screen_dc);
+            let Some((mem_dc, bits_ptr, byte_len)) = scratch.ensure(screen_dc.0, dst_w, dst_h)
+            else {
                 return false;
             };
 
             let ok = blt_exact_or_scaled(
                 (mem_dc, dst_w as i32, dst_h as i32),
-                screen_dc,
+                screen_dc.0,
                 (eff_x, eff_y, eff_w, eff_h),
                 fast_scale,
             );
@@ -1567,7 +1655,6 @@ mod win32_gdi {
                     captured = true;
                 }
             }
-            ReleaseDC(0, screen_dc);
             captured
         }
     }
@@ -1596,7 +1683,14 @@ mod win32_gdi {
         out
     }
 
+    /// Checks whether any visible, non-cloaked, opaque window sits above `target` overlapping `client_rect`.
+    ///
+    /// # Safety
+    /// `target` must be a valid window handle verified by `IsWindow` (handles invalidated mid-walk
+    /// are rejected safely by Win32 `GetWindow`/`DwmGetWindowAttribute` returning 0 / non-S_OK).
     unsafe fn is_hwnd_unoccluded_on_desktop(target: Hwnd, client_rect: &WinRect) -> bool {
+        // SAFETY: Walks Z-order with bounded step cap (128); `cloaked` (`u32`) and `ov` (`WinRect`)
+        // match the exact ABI sizes passed to `DwmGetWindowAttribute`.
         unsafe {
             let mut cur = GetWindow(target, GW_HWNDPREV);
             let mut steps = 0u32;
@@ -1666,6 +1760,10 @@ mod win32_gdi {
             return false;
         }
         let _dpi_guard = ThreadDpiGuard::enter();
+        // SAFETY: `hwnd` is validated with `IsWindow`/`IsWindowVisible`/`IsIconic` before querying
+        // geometry or calling `PrintWindow`; `screen_dc` is released via `ScreenDcGuard`; DIB
+        // pointers from `full_scratch`/`scaled_scratch` remain valid and non-aliasing while their
+        // respective `GdiScratchDib` buffers are not resized during slice reads.
         unsafe {
             if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 return false;
@@ -1680,21 +1778,19 @@ mod win32_gdi {
                 return false;
             }
 
-            let screen_dc = GetDC(0);
-            if screen_dc == 0 {
+            let Some(screen_dc) = ScreenDcGuard::acquire() else {
                 return false;
-            }
-            let horz_res = GetDeviceCaps(screen_dc, HORZRES);
-            let vert_res = GetDeviceCaps(screen_dc, VERTRES);
-            let desk_horz = GetDeviceCaps(screen_dc, DESKTOPHORZRES);
-            let desk_vert = GetDeviceCaps(screen_dc, DESKTOPVERTRES);
+            };
+            let horz_res = GetDeviceCaps(screen_dc.0, HORZRES);
+            let vert_res = GetDeviceCaps(screen_dc.0, VERTRES);
+            let desk_horz = GetDeviceCaps(screen_dc.0, DESKTOPHORZRES);
+            let desk_vert = GetDeviceCaps(screen_dc.0, DESKTOPVERTRES);
             let (_, _, win_w, win_h) = super::map_source_rect_for_dc_dpi(
                 (0, 0, raw_w, raw_h),
                 (horz_res, vert_res),
                 (desk_horz, desk_vert),
             );
             if win_w <= 0 || win_h <= 0 {
-                ReleaseDC(0, screen_dc);
                 return false;
             }
 
@@ -1715,7 +1811,7 @@ mod win32_gdi {
                 };
                 if is_hwnd_unoccluded_on_desktop(hwnd, &screen_client_rect)
                     && let Some((scaled_dc, dst_bits, dst_len)) =
-                        scaled_scratch.ensure(screen_dc, dst_w, dst_h)
+                        scaled_scratch.ensure(screen_dc.0, dst_w, dst_h)
                 {
                     let (eff_x, eff_y, _, _) = super::map_source_rect_for_dc_dpi(
                         (origin.x, origin.y, raw_w, raw_h),
@@ -1724,7 +1820,7 @@ mod win32_gdi {
                     );
                     let sb_ok = blt_exact_or_scaled(
                         (scaled_dc, dst_w as i32, dst_h as i32),
-                        screen_dc,
+                        screen_dc.0,
                         (eff_x + cx, eff_y + cy, cw, ch),
                         fast_scale,
                     );
@@ -1732,7 +1828,6 @@ mod win32_gdi {
                         let bgra = std::slice::from_raw_parts(dst_bits, dst_len);
                         if bgra.iter().any(|&b| b != 0) {
                             on_bgra(bgra);
-                            ReleaseDC(0, screen_dc);
                             return true;
                         }
                     }
@@ -1740,9 +1835,8 @@ mod win32_gdi {
             }
 
             let Some((full_dc, full_bits, full_byte_len)) =
-                full_scratch.ensure(screen_dc, win_w as u32, win_h as u32)
+                full_scratch.ensure(screen_dc.0, win_w as u32, win_h as u32)
             else {
-                ReleaseDC(0, screen_dc);
                 return false;
             };
 
@@ -1763,7 +1857,7 @@ mod win32_gdi {
                     on_bgra(full_bgra);
                     captured = true;
                 } else if let Some((scaled_dc, dst_bits, dst_len)) =
-                    scaled_scratch.ensure(screen_dc, dst_w, dst_h)
+                    scaled_scratch.ensure(screen_dc.0, dst_w, dst_h)
                 {
                     let sb_ok = blt_exact_or_scaled(
                         (scaled_dc, dst_w as i32, dst_h as i32),
@@ -1779,7 +1873,6 @@ mod win32_gdi {
                 }
             }
 
-            ReleaseDC(0, screen_dc);
             captured
         }
     }
@@ -2246,8 +2339,6 @@ pub fn play_live_alert_sound(
 ) {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::ffi::OsStrExt;
-
         #[link(name = "winmm")]
         unsafe extern "system" {
             fn PlaySoundW(
@@ -2269,12 +2360,6 @@ pub fn play_live_alert_sound(
 
         let path_opt = resolve_live_alert_sound_path(kind, project_root, settings);
         std::thread::spawn(move || {
-            let to_wide = |s: &str| -> Vec<u16> {
-                std::ffi::OsStr::new(s)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect()
-            };
             if let Some(path) = path_opt {
                 let ext = path
                     .extension()
@@ -2282,7 +2367,9 @@ pub fn play_live_alert_sound(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if ext == "wav" {
-                    let w = to_wide(&path.to_string_lossy());
+                    let w = studio_core::win32_util::wide_null_path(&path);
+                    // SAFETY: `w` is a NUL-terminated UTF-16 file path that outlives synchronous
+                    // `PlaySoundW(..., SND_FILENAME | SND_SYNC | SND_NODEFAULT)`.
                     unsafe {
                         let _ = PlaySoundW(
                             w.as_ptr(),
@@ -2300,9 +2387,14 @@ pub fn play_live_alert_sound(
                         .map_or(0, |d| d.as_millis() % 100_000)
                 );
                 let p_str = path.to_string_lossy().replace('"', "");
-                let open_cmd = to_wide(&format!("open \"{p_str}\" alias {alias}"));
-                let play_cmd = to_wide(&format!("play {alias} wait"));
-                let close_cmd = to_wide(&format!("close {alias}"));
+                let open_cmd = studio_core::win32_util::wide_null_str(&format!(
+                    "open \"{p_str}\" alias {alias}"
+                ));
+                let play_cmd =
+                    studio_core::win32_util::wide_null_str(&format!("play {alias} wait"));
+                let close_cmd = studio_core::win32_util::wide_null_str(&format!("close {alias}"));
+                // SAFETY: All three MCI command strings are NUL-terminated UTF-16; null return
+                // buffer with zero length and null callback HWND are valid per `mciSendStringW`.
                 unsafe {
                     if mciSendStringW(
                         open_cmd.as_ptr(),
@@ -2328,6 +2420,8 @@ pub fn play_live_alert_sound(
                 }
             }
             let wav = synthesize_fallback_alert_wav(kind);
+            // SAFETY: `wav` contains a complete self-contained RIFF/WAVE header + PCM payload and
+            // remains alive for the full duration of synchronous `PlaySoundW(..., SND_MEMORY | SND_SYNC)`.
             unsafe {
                 let _ = PlaySoundW(
                     wav.as_ptr().cast::<u16>(),

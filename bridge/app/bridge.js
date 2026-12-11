@@ -20,6 +20,9 @@ const {
   dispatchRpcLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  isAllowedBrowserNavigationUrl,
+  redactUrl,
+  redactInlineUrls,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
   sanitizeBrowserUserAgent,
@@ -2964,7 +2967,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       try {
         fs.writeFileSync(
           debugLogPath,
-          `[${new Date().toISOString()}] init url=${validUrl} size=${bw}x${bh}@${bfps} partition=${BROWSER_SOURCE_PARTITION}\n`
+          `[${new Date().toISOString()}] init url=${redactUrl(validUrl)} size=${bw}x${bh}@${bfps} partition=${BROWSER_SOURCE_PARTITION}\n`
         );
       } catch {
         // Best-effort debug log initialization.
@@ -2982,7 +2985,8 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           offscreen: true,
           contextIsolation: true,
           nodeIntegration: false,
-          sandbox: false,
+          // Preload only imports `webFrame`, which is supported in Electron sandboxed preloads.
+          sandbox: true,
           backgroundThrottling: false,
           preload: path.join(__dirname, 'browser_source_preload.js'),
         },
@@ -2994,17 +2998,31 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       }
       win.webContents.on('console-message', (...args) => {
         const c = normalizeConsoleMessageArgs(...args);
-        const loc = c.sourceId ? ` (${c.sourceId}:${c.line})` : c.line ? ` (line ${c.line})` : '';
-        logDebug(`console[${c.level}] ${c.message}${loc}`);
+        const safeSource = c.sourceId ? redactUrl(c.sourceId) : '';
+        const loc = safeSource ? ` (${safeSource}:${c.line})` : c.line ? ` (line ${c.line})` : '';
+        const safeMsg = redactInlineUrls(c.message).slice(0, 1024);
+        logDebug(`console[${c.level}] ${safeMsg}${loc}`);
       });
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      win.webContents.on('will-navigate', (event, targetUrl) => {
+        if (!isAllowedBrowserNavigationUrl(targetUrl)) {
+          event.preventDefault();
+          logDebug(`will-navigate blocked url=${redactUrl(targetUrl)}`);
+        }
+      });
+      win.webContents.on('will-redirect', (event, targetUrl) => {
+        if (!isAllowedBrowserNavigationUrl(targetUrl)) {
+          event.preventDefault();
+          logDebug(`will-redirect blocked url=${redactUrl(targetUrl)}`);
+        }
+      });
       win.webContents.on('render-process-gone', (_e, details) => {
         logDebug(`render-process-gone reason=${details && details.reason} exitCode=${details && details.exitCode}`);
       });
       win.webContents.on('did-fail-provisional-load', (_e, code, desc, failedUrl, isMainFrame) => {
         if (code === -3 && isMainFrame !== false) return;
         logDebug(
-          `did-fail-provisional-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${failedUrl}`
+          `did-fail-provisional-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${redactUrl(failedUrl)}`
         );
       });
       const rawSessionUa =
@@ -3217,27 +3235,28 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           if (!frame || frame.isDestroyed()) return;
           const frameUrl = String(frame.url || '');
           if (!frameUrl.startsWith('http://') && !frameUrl.startsWith('https://')) return;
-          logDebug(`subframe-finish-load url=${frameUrl}`);
+          const safeFrameUrl = redactUrl(frameUrl);
+          logDebug(`subframe-finish-load url=${safeFrameUrl}`);
           frame
             .executeJavaScript(buildBrowserVisibilityOverrideScript())
             .then((vis) => {
               if (vis && vis.error) {
-                logDebug(`subframe visibility err=${vis.error} url=${frameUrl}`);
+                logDebug(`subframe visibility err=${vis.error} url=${safeFrameUrl}`);
               } else {
                 logDebug(
-                  `subframe visibility before=${vis && vis.before} after=${vis && vis.after} hasFocus=${vis && vis.hasFocus} url=${frameUrl}`
+                  `subframe visibility before=${vis && vis.before} after=${vis && vis.after} hasFocus=${vis && vis.hasFocus} url=${safeFrameUrl}`
                 );
               }
             })
             .catch((err) => {
-              logDebug(`subframe visibility err=${String(err)} url=${frameUrl}`);
+              logDebug(`subframe visibility err=${String(err)} url=${safeFrameUrl}`);
             });
         } catch (err) {
           logDebug(`did-frame-finish-load err=${String(err)}`);
         }
       });
       win.webContents.on('did-finish-load', () => {
-        logDebug(`did-finish-load url=${win.webContents.getURL()}`);
+        logDebug(`did-finish-load url=${redactUrl(win.webContents.getURL())}`);
         rec.finishedLoadAt = Date.now();
         enablePaintingOnceReady();
         if (shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) return;
@@ -3248,19 +3267,20 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       });
       win.webContents.on('did-fail-load', (_e, code, desc, failedUrl, isMainFrame) => {
         if (code === -3 && isMainFrame !== false) return;
-        logDebug(`did-fail-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${failedUrl}`);
+        const safeFailed = redactUrl(failedUrl || validUrl);
+        logDebug(`did-fail-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${safeFailed}`);
         if (isMainFrame !== false) {
           sendEvent('bridge.warn', {
             stage: 'browserSource',
             layerId: clientId,
-            message: `Browser source load failed (${code}: ${desc}) for ${failedUrl || validUrl}`,
+            message: `Browser source load failed (${code}: ${desc}) for ${safeFailed}`,
           });
         }
       });
       win.webContents.on('paint', (_evt, _dirty, image) => {
         enqueueImageFrame(image, 'paint');
       });
-      win.loadURL(validUrl).catch((e) => logDebug(`loadURL err=${String(e)}`));
+      win.loadURL(validUrl).catch((e) => logDebug(`loadURL err=${redactInlineUrls(String(e))}`));
     }
 
     return {
@@ -4458,8 +4478,19 @@ initTtnetBeforeReady();
 
 app.whenReady().then(async () => {
   session.defaultSession.clearCache().catch(() => {});
+  const browserSourceSession = session.fromPartition(BROWSER_SOURCE_PARTITION);
+  // Deny all sensitive browser permissions (camera, mic, geolocation, clipboard, notifications, etc.)
+  // for Browser Source overlays; audio/video playback does not use permission prompts.
+  browserSourceSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+  if (typeof browserSourceSession.setPermissionCheckHandler === 'function') {
+    browserSourceSession.setPermissionCheckHandler(() => false);
+  }
   // Clear HTTP cache only for the isolated browser-source partition; keep overlay cookies intact.
-  session.fromPartition(BROWSER_SOURCE_PARTITION).clearCache().catch(() => {});
+  browserSourceSession.clearCache().catch(() => {
+    // Best-effort startup cache trim for isolated browser sources.
+  });
   // Sweep stale (>7 days) orphan frame/log artifacts inside browser_frames only.
   cleanupStaleBrowserFrameFiles(path.join(userDataDir, 'browser_frames'));
   await initTtnetAndMetaSec();

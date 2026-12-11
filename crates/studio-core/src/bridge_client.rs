@@ -497,12 +497,12 @@ pub fn sync_bridge_js_into_runtime(project_root: &Path) {
 pub fn cleanup_stale_staged_runtime_processes(project_root: &Path) {
     #[cfg(target_os = "windows")]
     {
+        use crate::win32_util::OwnedKernelHandle;
         use std::ffi::c_void;
 
         const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
         const PROCESS_TERMINATE: u32 = 0x0001;
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
 
         #[repr(C)]
         struct ProcessEntry32W {
@@ -535,7 +535,6 @@ pub fn cleanup_stale_staged_runtime_processes(project_root: &Path) {
                 lpdw_size: *mut u32,
             ) -> i32;
             fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
-            fn CloseHandle(h_object: *mut c_void) -> i32;
         }
 
         let runtime_prefix = normalize_path_key(&project_root.join(".runtime"));
@@ -544,54 +543,74 @@ pub fn cleanup_stale_staged_runtime_processes(project_root: &Path) {
         }
         let my_pid = std::process::id();
 
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
-                return;
-            }
-            let mut pe = ProcessEntry32W {
-                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
-                cnt_usage: 0,
-                th32_process_id: 0,
-                th32_default_heap_id: 0,
-                th32_module_id: 0,
-                cnt_threads: 0,
-                th32_parent_process_id: 0,
-                pc_pri_class_base: 0,
-                dw_flags: 0,
-                sz_exe_file: [0u16; 260],
-            };
-            let mut path_buf = [0u16; 1024];
-            if Process32FirstW(snap, &mut pe) != 0 {
-                loop {
-                    let pid = pe.th32_process_id;
-                    if pid != 0 && pid != my_pid {
-                        let h = OpenProcess(
+        // SAFETY: `CreateToolhelp32Snapshot` returns a newly created kernel snapshot handle (or
+        // `INVALID_HANDLE_VALUE`), which `OwnedKernelHandle::from_raw` validates and owns until drop.
+        let Some(snap) = (unsafe {
+            OwnedKernelHandle::from_raw(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
+        }) else {
+            return;
+        };
+
+        let mut pe = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        let mut path_buf = [0u16; 1024];
+
+        // SAFETY: `snap.as_raw()` is a live Toolhelp snapshot handle and `pe.dw_size` equals
+        // `size_of::<ProcessEntry32W>()` as required by `Process32FirstW`.
+        if unsafe { Process32FirstW(snap.as_raw(), &mut pe) } != 0 {
+            loop {
+                let pid = pe.th32_process_id;
+                if pid != 0 && pid != my_pid {
+                    // SAFETY: `OpenProcess` returns either null or a newly opened process handle
+                    // immediately transferred to `OwnedKernelHandle` for deterministic `CloseHandle`.
+                    let proc_handle = unsafe {
+                        OwnedKernelHandle::from_raw(OpenProcess(
                             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
                             0,
                             pid,
-                        );
-                        if !h.is_null() {
-                            let mut len = path_buf.len() as u32;
-                            if QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut len)
-                                != 0
-                                && len > 0
-                            {
-                                let exe_str = String::from_utf16_lossy(&path_buf[..len as usize]);
-                                let norm = normalize_path_key(Path::new(&exe_str));
-                                if norm.starts_with(&runtime_prefix) {
-                                    let _ = TerminateProcess(h, 0);
+                        ))
+                    };
+                    if let Some(h) = proc_handle {
+                        let mut len = path_buf.len() as u32;
+                        // SAFETY: `h.as_raw()` has `PROCESS_QUERY_LIMITED_INFORMATION`; `path_buf`
+                        // has writable capacity `len` UTF-16 code units; Windows sets `len` to the
+                        // number of code units written (excluding NUL) on success.
+                        let ok = unsafe {
+                            QueryFullProcessImageNameW(
+                                h.as_raw(),
+                                0,
+                                path_buf.as_mut_ptr(),
+                                &mut len,
+                            )
+                        };
+                        if ok != 0 && len > 0 && (len as usize) <= path_buf.len() {
+                            let exe_str = String::from_utf16_lossy(&path_buf[..len as usize]);
+                            let norm = normalize_path_key(Path::new(&exe_str));
+                            if norm.starts_with(&runtime_prefix) {
+                                // SAFETY: `h.as_raw()` is a valid process handle opened with
+                                // `PROCESS_TERMINATE` belonging strictly to this project's `.runtime`.
+                                unsafe {
+                                    let _ = TerminateProcess(h.as_raw(), 0);
                                 }
                             }
-                            let _ = CloseHandle(h);
                         }
                     }
-                    if Process32NextW(snap, &mut pe) == 0 {
-                        break;
-                    }
+                }
+                // SAFETY: `snap.as_raw()` is still live and `pe.dw_size` remains initialized.
+                if unsafe { Process32NextW(snap.as_raw(), &mut pe) } == 0 {
+                    break;
                 }
             }
-            let _ = CloseHandle(snap);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -621,7 +640,7 @@ impl BridgeClient {
             return Err(ENGINE_NOT_INSTALLED_ERR.into());
         };
 
-        let userdata_dir = project_root.join(".userdata");
+        let userdata_dir = crate::session_import::resolve_userdata_dir(project_root);
         let current_path = std::env::var("PATH").unwrap_or_default();
         let merged_path = format!("{};{current_path}", path_extra.display());
 

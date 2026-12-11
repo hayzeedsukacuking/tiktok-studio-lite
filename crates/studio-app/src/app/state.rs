@@ -235,10 +235,7 @@ pub(super) fn next_unique_id(prefix: &str) -> String {
 }
 
 pub(super) fn userdata_dir(project_root: &Path) -> PathBuf {
-    std::env::var("TTL_USERDATA_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| project_root.join(".userdata"), PathBuf::from)
+    resolve_userdata_dir(project_root)
 }
 
 pub(super) fn profile_file_path(project_root: &Path) -> PathBuf {

@@ -71,6 +71,9 @@ const {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  isAllowedBrowserNavigationUrl,
+  redactUrl,
+  redactInlineUrls,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
   sanitizeBrowserUserAgent,
@@ -2393,4 +2396,109 @@ test('isSolidOpaqueWhiteBgra detects full opaque white flash frames and allows t
     }
   }
   assert.equal(isSolidOpaqueWhiteBgra(alertCard, w, h), false);
+});
+
+test('redactUrl strips query strings, fragments, and credentials while blocking non-http navigation', () => {
+  assert.equal(
+    redactUrl('https://saweria.co/overlays/alert?streamKey=secret123&color=red#top'),
+    'https://saweria.co/overlays/alert'
+  );
+  assert.equal(
+    redactUrl('https://user:pass@sociabuzz.com/pro/tribe/alert1/v3/6995691430?gifActive=1#hash'),
+    'https://sociabuzz.com/pro/tribe/alert1/v3/6995691430'
+  );
+  assert.equal(
+    redactUrl('http://127.0.0.1:8080/widget?token=abc'),
+    'http://127.0.0.1:8080/widget'
+  );
+  assert.equal(redactUrl('file:///C:/Users/secret/key.txt?x=1'), 'file:[redacted]');
+  assert.equal(redactUrl('javascript:alert(1)'), 'javascript:[redacted]');
+  assert.equal(redactUrl('not a url?secret=1'), '[invalid-url]');
+  assert.equal(redactUrl(''), '');
+
+  assert.equal(
+    redactInlineUrls(
+      'Failed loading https://saweria.co/api?streamKey=SUPERSECRET and http://127.0.0.1:3000/a#frag!'
+    ),
+    'Failed loading https://saweria.co/api and http://127.0.0.1:3000/a'
+  );
+
+  assert.equal(isAllowedBrowserNavigationUrl('https://www.youtube.com/embed/abc?enablejsapi=1'), true);
+  assert.equal(isAllowedBrowserNavigationUrl('http://127.0.0.1:8080/overlay'), true);
+  assert.equal(isAllowedBrowserNavigationUrl('file:///C:/Windows/win.ini'), false);
+  assert.equal(isAllowedBrowserNavigationUrl('javascript:void(0)'), false);
+  assert.equal(isAllowedBrowserNavigationUrl('ms-msdt:/id'), false);
+});
+
+test('auth.logout stops liveIm, clears defaultSession cookies/storage/caches, and leaves browser-source partition untouched', async () => {
+  const createAuthRpcHandlers = require('../app/rpc/auth.js');
+  const calls = [];
+  let browserPartitionTouched = false;
+  const removed = [];
+  const state = {
+    recentPassportSetCookies: ['sessionid=abc'],
+    userRegion: 'ID',
+  };
+  const handlers = createAuthRpcHandlers({
+    BrowserWindow: function MockWin() {},
+    QR_ASSURANCE_DOMAINS: [],
+    buildAuthStatus: async () => ({ loggedIn: false }),
+    generateClientSecret: () => '',
+    http: null,
+    https: null,
+    injectClientSecretIntoQrUrl: (u) => u,
+    liveIm: {
+      stop: () => calls.push('liveIm.stop'),
+    },
+    path: require('path'),
+    qrStatusPriority: () => 0,
+    session: {
+      fromPartition: () => {
+        browserPartitionTouched = true;
+        return {};
+      },
+      defaultSession: {
+        cookies: {
+          get: async () => [
+            { domain: '.tiktok.com', path: '/', name: 'sessionid' },
+            { domain: '.tiktokv.com', path: '/', name: 'sid_tt' },
+          ],
+          remove: async (url, name) => {
+            removed.push({ url, name });
+          },
+          flushStore: async () => {
+            calls.push('flushStore');
+          },
+        },
+        clearStorageData: async (opts) => {
+          calls.push(`clearStorageData:${opts.storages.join(',')}`);
+        },
+        clearAuthCache: async () => {
+          calls.push('clearAuthCache');
+        },
+        clearCache: async () => {
+          calls.push('clearCache');
+        },
+      },
+    },
+    state,
+    syncSessionCookiesAcrossDomains: async () => {},
+    ttFetchJson: async () => ({}),
+    ttFetchWithMeta: async () => ({}),
+  });
+
+  const res = await handlers['auth.logout']();
+  assert.deepEqual(res, { loggedIn: false });
+  assert.equal(browserPartitionTouched, false);
+  assert.deepEqual(removed, [
+    { url: 'https://tiktok.com/', name: 'sessionid' },
+    { url: 'https://tiktokv.com/', name: 'sid_tt' },
+  ]);
+  assert.equal(calls[0], 'liveIm.stop');
+  assert.ok(calls.some((c) => c.startsWith('clearStorageData:') && c.includes('cookies') && c.includes('localstorage')));
+  assert.ok(calls.includes('clearAuthCache'));
+  assert.ok(calls.includes('clearCache'));
+  assert.ok(calls.includes('flushStore'));
+  assert.deepEqual(state.recentPassportSetCookies, []);
+  assert.equal(state.userRegion, '');
 });

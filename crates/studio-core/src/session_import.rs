@@ -5,6 +5,24 @@ pub fn default_original_tiktok_appdata() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|roaming| PathBuf::from(roaming).join("TikTok LIVE Studio"))
 }
 
+/// Resolves the runtime `.userdata` directory from `TTL_USERDATA_DIR` (when non-empty),
+/// falling back to `<project_root>/.userdata`.
+pub fn resolve_userdata_dir(project_root: &Path) -> PathBuf {
+    let env_val = std::env::var("TTL_USERDATA_DIR").ok();
+    resolve_userdata_dir_with_override(project_root, env_val.as_deref())
+}
+
+/// Pure helper backing [`resolve_userdata_dir`] for deterministic testing without mutating env.
+pub fn resolve_userdata_dir_with_override(
+    project_root: &Path,
+    env_override: Option<&str>,
+) -> PathBuf {
+    env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| project_root.join(".userdata"), PathBuf::from)
+}
+
 pub fn copy_original_session_storage(
     src_appdata_dir: &Path,
     dst_userdata_dir: &Path,
@@ -75,5 +93,22 @@ mod tests {
             b"sqlite-cookie-bytes"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_userdata_dir_honors_non_empty_override_and_falls_back_to_project_root() {
+        let root = Path::new(r"C:\Apps\TikTokLite");
+        assert_eq!(
+            resolve_userdata_dir_with_override(root, None),
+            root.join(".userdata")
+        );
+        assert_eq!(
+            resolve_userdata_dir_with_override(root, Some("   ")),
+            root.join(".userdata")
+        );
+        assert_eq!(
+            resolve_userdata_dir_with_override(root, Some(r"  C:\Users\me\AppData\Local\TTL  ")),
+            PathBuf::from(r"C:\Users\me\AppData\Local\TTL")
+        );
     }
 }

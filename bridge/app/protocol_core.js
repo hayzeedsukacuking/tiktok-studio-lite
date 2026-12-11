@@ -3630,6 +3630,33 @@ function validateBrowserSourceUrl(raw) {
   }
 }
 
+function isAllowedBrowserNavigationUrl(raw) {
+  return validateBrowserSourceUrl(raw) !== null;
+}
+
+// Strips query strings, fragments, and embedded credentials from URLs before logging so overlay
+// tokens (e.g. Saweria streamKey, SociaBuzz params) never leak to debug logs or events.
+function redactUrl(raw) {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return `${u.origin}${u.pathname}`;
+    }
+    return `${u.protocol}[redacted]`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+function redactInlineUrls(text) {
+  return String(text === undefined || text === null ? '' : text).replace(
+    /https?:\/\/[^\s"'<>)\]]+/gi,
+    (match) => redactUrl(match)
+  );
+}
+
 // Must stay in lockstep with `sanitize_browser_layer_id` in
 // `crates/studio-app/src/obs_model/scene.rs` (tested with identical vectors on both sides).
 function sanitizeBrowserLayerId(clientId) {
@@ -4013,6 +4040,9 @@ module.exports = {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  isAllowedBrowserNavigationUrl,
+  redactUrl,
+  redactInlineUrls,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
   sanitizeBrowserUserAgent,

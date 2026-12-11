@@ -72,7 +72,9 @@ use studio_core::engine_updater::{
     run_mobile_cast_usb_driver_once, suppress_mobile_cast_auto_uac, uninstall_mobile_casting,
 };
 use studio_core::runtime_guard::check_no_conflicting_tiktok_studio;
-use studio_core::session_import::{copy_original_session_storage, default_original_tiktok_appdata};
+use studio_core::session_import::{
+    copy_original_session_storage, default_original_tiktok_appdata, resolve_userdata_dir,
+};
 
 mod docks;
 mod hotkeys;

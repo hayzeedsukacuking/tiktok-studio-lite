@@ -1061,6 +1061,79 @@ mod win32_text {
         ) -> Hfont;
     }
 
+    struct ScreenDcGuard(Hdc);
+    impl ScreenDcGuard {
+        fn acquire() -> Option<Self> {
+            // SAFETY: `GetDC(0)` queries the desktop display device context and returns `0` on
+            // failure; non-zero handles are released once via `ReleaseDC(0, hdc)` in `Drop`.
+            let hdc = unsafe { GetDC(0) };
+            (hdc != 0).then_some(Self(hdc))
+        }
+    }
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-zero screen DC acquired from `GetDC(0)` and released once.
+            unsafe {
+                ReleaseDC(0, self.0);
+            }
+        }
+    }
+
+    struct MemDcGuard(Hdc);
+    impl MemDcGuard {
+        fn new_compatible(screen_dc: &ScreenDcGuard) -> Option<Self> {
+            // SAFETY: `screen_dc.0` is a live display DC; returned compatible memory DC is owned
+            // and deleted once via `DeleteDC` in `Drop`.
+            let hdc = unsafe { CreateCompatibleDC(screen_dc.0) };
+            (hdc != 0).then_some(Self(hdc))
+        }
+    }
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid owned memory DC with all temporary objects unselected
+            // before `MemDcGuard` drops (enforced by lexical guard order).
+            unsafe {
+                DeleteDC(self.0);
+            }
+        }
+    }
+
+    struct GdiObjectGuard(HgdioBJ);
+    impl Drop for GdiObjectGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` is an owned GDI object (`HFONT` or `HBITMAP`) that is no longer
+                // selected into any DC when dropped.
+                unsafe {
+                    DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
+    struct SelectedGdiGuard {
+        dc: Hdc,
+        prev: HgdioBJ,
+    }
+    impl SelectedGdiGuard {
+        fn select(dc: Hdc, obj: HgdioBJ) -> Self {
+            // SAFETY: `dc` is an active memory DC and `obj` is a valid compatible GDI object
+            // whose lifetime strictly outlives this `SelectedGdiGuard`.
+            let prev = unsafe { SelectObject(dc, obj) };
+            Self { dc, prev }
+        }
+    }
+    impl Drop for SelectedGdiGuard {
+        fn drop(&mut self) {
+            if self.prev != 0 {
+                // SAFETY: Restores the original GDI object before the temporary object or DC drops.
+                unsafe {
+                    SelectObject(self.dc, self.prev);
+                }
+            }
+        }
+    }
+
     /// Renders white anti-aliased glyphs onto a black 32-bit DIB and reads luminance as crisp alpha mask.
     fn render_alpha_mask(
         dc: Hdc,
@@ -1071,6 +1144,9 @@ mod win32_text {
         pad_x: i32,
         pad_y: i32,
     ) -> Option<Vec<u8>> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
         let bmi = BitmapInfo {
             bmi_header: BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -1087,19 +1163,24 @@ mod win32_text {
             },
             bmi_colors: [0],
         };
-        unsafe {
-            let mut bits: *mut u8 = ptr::null_mut();
-            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-            if dib == 0 || bits.is_null() {
-                if dib != 0 {
-                    DeleteObject(dib);
-                }
-                return None;
-            }
-            let total_bytes = (w as usize) * (h as usize) * 4;
+        let mut bits: *mut u8 = ptr::null_mut();
+        // SAFETY: `dc` is a valid compatible DC, `bmi` has exact `BitmapInfoHeader` size and
+        // positive top-down dimensions `(w, -h)`, and `&mut bits` receives the system-allocated
+        // `w * h * 4` byte pixel buffer owned by `dib`.
+        let dib_raw =
+            unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0) };
+        let _dib = GdiObjectGuard(dib_raw);
+        if dib_raw == 0 || bits.is_null() {
+            return None;
+        }
+        let total_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let _sel_bmp = SelectedGdiGuard::select(dc, dib_raw);
+        let _sel_font = SelectedGdiGuard::select(dc, font);
+
+        // SAFETY: `bits` points to `total_bytes` writable bytes owned by the live `dib_raw`
+        // section; `wide_text` is a valid UTF-16 slice whose length fits `i32`.
+        let mask = unsafe {
             ptr::write_bytes(bits, 0, total_bytes);
-            let old_bmp = SelectObject(dc, dib);
-            let old_font = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, 0x00FF_FFFF); // pure white on black
 
@@ -1123,12 +1204,9 @@ mod win32_text {
                 // Max channel from anti-aliased white-on-black text gives crisp coverage alpha
                 mask[i] = px[0].max(px[1]).max(px[2]);
             }
-
-            SelectObject(dc, old_font);
-            SelectObject(dc, old_bmp);
-            DeleteObject(dib);
-            Some(mask)
-        }
+            mask
+        };
+        Some(mask)
     }
 
     pub fn rasterize_text_rgba(text: &str, spec: &TextRenderSpec) -> Option<(RgbaImage, u32, u32)> {
@@ -1142,23 +1220,15 @@ mod win32_text {
         } else {
             spec.font_family.trim()
         };
-        let wide_face: Vec<u16> = std::ffi::OsStr::new(face_name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide_face = studio_core::win32_util::wide_null_str(face_name);
         let font_px = spec.font_size.clamp(12, 240) as i32;
 
-        unsafe {
-            let screen_dc = GetDC(0);
-            if screen_dc == 0 {
-                return None;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc == 0 {
-                ReleaseDC(0, screen_dc);
-                return None;
-            }
-            let font = CreateFontW(
+        let screen_dc = ScreenDcGuard::acquire()?;
+        let mem_dc = MemDcGuard::new_compatible(&screen_dc)?;
+        // SAFETY: `wide_face` is NUL-terminated UTF-16; returned `HFONT` is wrapped in
+        // `GdiObjectGuard` so it is deleted after being deselected from `mem_dc`.
+        let font_raw = unsafe {
+            CreateFontW(
                 -font_px,
                 0,
                 0,
@@ -1173,95 +1243,97 @@ mod win32_text {
                 ANTIALIASED_QUALITY,
                 DEFAULT_PITCH,
                 wide_face.as_ptr(),
-            );
-            if font == 0 {
-                DeleteDC(mem_dc);
-                ReleaseDC(0, screen_dc);
-                return None;
+            )
+        };
+        if font_raw == 0 {
+            return None;
+        }
+        let font = GdiObjectGuard(font_raw);
+
+        let mut calc_rc = WinRect::default();
+        {
+            let _sel_font = SelectedGdiGuard::select(mem_dc.0, font.0);
+            // SAFETY: `mem_dc.0` has `font` selected, `wide_text` is valid for its length, and
+            // `DT_CALCRECT` only writes bounding coordinates into `calc_rc`.
+            unsafe {
+                DrawTextW(
+                    mem_dc.0,
+                    wide_text.as_ptr(),
+                    wide_text.len() as i32,
+                    &mut calc_rc,
+                    DT_LEFT | DT_TOP | DT_CALCRECT | DT_NOPREFIX,
+                );
             }
+        }
 
-            let old_font = SelectObject(mem_dc, font);
-            let mut calc_rc = WinRect::default();
-            DrawTextW(
-                mem_dc,
-                wide_text.as_ptr(),
-                wide_text.len() as i32,
-                &mut calc_rc,
-                DT_LEFT | DT_TOP | DT_CALCRECT | DT_NOPREFIX,
-            );
-            SelectObject(mem_dc, old_font);
+        let outline_px = if spec.outline {
+            (font_px / 18).clamp(2, 5)
+        } else {
+            0
+        };
+        let pad = (outline_px + 12).max(14);
+        let w = (calc_rc.right - calc_rc.left + pad * 2).clamp(32, 1920);
+        let h = (calc_rc.bottom - calc_rc.top + pad * 2).clamp(32, 1080);
 
-            let outline_px = if spec.outline {
-                (font_px / 18).clamp(2, 5)
-            } else {
-                0
-            };
-            let pad = (outline_px + 12).max(14);
-            let w = (calc_rc.right - calc_rc.left + pad * 2).clamp(32, 1920);
-            let h = (calc_rc.bottom - calc_rc.top + pad * 2).clamp(32, 1080);
+        let mask = render_alpha_mask(mem_dc.0, font.0, &wide_text, w, h, pad, pad)?;
+        drop(font);
+        drop(mem_dc);
+        drop(screen_dc);
 
-            let mask = render_alpha_mask(mem_dc, font, &wide_text, w, h, pad, pad);
+        let wu = w as usize;
+        let hu = h as usize;
+        let mut img = RgbaImage::from_pixel(w as u32, h as u32, Rgba(spec.bg_color));
 
-            DeleteObject(font);
-            DeleteDC(mem_dc);
-            ReleaseDC(0, screen_dc);
-
-            let mask = mask?;
-            let wu = w as usize;
-            let hu = h as usize;
-            let mut img = RgbaImage::from_pixel(w as u32, h as u32, Rgba(spec.bg_color));
-
-            // Optional crisp outline pass by dilating glyph alpha mask
-            if outline_px > 0 && spec.outline_color[3] > 0 {
-                let rad = outline_px;
-                let or = spec.outline_color[0] as f32;
-                let og = spec.outline_color[1] as f32;
-                let ob = spec.outline_color[2] as f32;
-                let oa_max = (spec.outline_color[3] as f32) / 255.0;
-                for y in 0..hu {
-                    for x in 0..wu {
-                        let mut best = 0u8;
-                        let y0 = (y as i32 - rad).max(0) as usize;
-                        let y1 = (y as i32 + rad).min(hu as i32 - 1) as usize;
-                        let x0 = (x as i32 - rad).max(0) as usize;
-                        let x1 = (x as i32 + rad).min(wu as i32 - 1) as usize;
-                        for ny in y0..=y1 {
-                            let dy = ny as i32 - y as i32;
-                            for nx in x0..=x1 {
-                                let dx = nx as i32 - x as i32;
-                                if dx * dx + dy * dy <= rad * rad + 1 {
-                                    let v = mask[ny * wu + nx];
-                                    if v > best {
-                                        best = v;
-                                    }
+        // Optional crisp outline pass by dilating glyph alpha mask
+        if outline_px > 0 && spec.outline_color[3] > 0 {
+            let rad = outline_px;
+            let or = spec.outline_color[0] as f32;
+            let og = spec.outline_color[1] as f32;
+            let ob = spec.outline_color[2] as f32;
+            let oa_max = (spec.outline_color[3] as f32) / 255.0;
+            for y in 0..hu {
+                for x in 0..wu {
+                    let mut best = 0u8;
+                    let y0 = (y as i32 - rad).max(0) as usize;
+                    let y1 = (y as i32 + rad).min(hu as i32 - 1) as usize;
+                    let x0 = (x as i32 - rad).max(0) as usize;
+                    let x1 = (x as i32 + rad).min(wu as i32 - 1) as usize;
+                    for ny in y0..=y1 {
+                        let dy = ny as i32 - y as i32;
+                        for nx in x0..=x1 {
+                            let dx = nx as i32 - x as i32;
+                            if dx * dx + dy * dy <= rad * rad + 1 {
+                                let v = mask[ny * wu + nx];
+                                if v > best {
+                                    best = v;
                                 }
                             }
                         }
-                        if best > 0 {
-                            let sa = (best as f32 / 255.0) * oa_max;
-                            blend_pixel(img.get_pixel_mut(x as u32, y as u32), or, og, ob, sa);
-                        }
+                    }
+                    if best > 0 {
+                        let sa = (best as f32 / 255.0) * oa_max;
+                        blend_pixel(img.get_pixel_mut(x as u32, y as u32), or, og, ob, sa);
                     }
                 }
             }
-
-            // Foreground text glyphs
-            let fr = spec.color[0] as f32;
-            let fg = spec.color[1] as f32;
-            let fb = spec.color[2] as f32;
-            let fa_max = (spec.color[3] as f32) / 255.0;
-            for y in 0..hu {
-                for x in 0..wu {
-                    let cov = mask[y * wu + x];
-                    if cov > 0 {
-                        let sa = (cov as f32 / 255.0) * fa_max;
-                        blend_pixel(img.get_pixel_mut(x as u32, y as u32), fr, fg, fb, sa);
-                    }
-                }
-            }
-
-            Some((img, w as u32, h as u32))
         }
+
+        // Foreground text glyphs
+        let fr = spec.color[0] as f32;
+        let fg = spec.color[1] as f32;
+        let fb = spec.color[2] as f32;
+        let fa_max = (spec.color[3] as f32) / 255.0;
+        for y in 0..hu {
+            for x in 0..wu {
+                let cov = mask[y * wu + x];
+                if cov > 0 {
+                    let sa = (cov as f32 / 255.0) * fa_max;
+                    blend_pixel(img.get_pixel_mut(x as u32, y as u32), fr, fg, fb, sa);
+                }
+            }
+        }
+
+        Some((img, w as u32, h as u32))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1282,21 +1354,17 @@ mod win32_text {
         if wide_text.is_empty() || max_w <= 4 || max_h <= 4 {
             return 0;
         }
-        let wide_face: Vec<u16> = std::ffi::OsStr::new(face_name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let screen_dc = GetDC(0);
-            if screen_dc == 0 {
-                return 0;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc == 0 {
-                ReleaseDC(0, screen_dc);
-                return 0;
-            }
-            let font = CreateFontW(
+        let wide_face = studio_core::win32_util::wide_null_str(face_name);
+        let Some(screen_dc) = ScreenDcGuard::acquire() else {
+            return 0;
+        };
+        let Some(mem_dc) = MemDcGuard::new_compatible(&screen_dc) else {
+            return 0;
+        };
+        // SAFETY: `wide_face` is NUL-terminated UTF-16; returned `HFONT` is guarded by
+        // `GdiObjectGuard` and outlives `_sel_font`.
+        let font_raw = unsafe {
+            CreateFontW(
                 -font_px.clamp(10, 120),
                 0,
                 0,
@@ -1311,45 +1379,68 @@ mod win32_text {
                 ANTIALIASED_QUALITY,
                 DEFAULT_PITCH,
                 wide_face.as_ptr(),
-            );
-            if font == 0 {
-                DeleteDC(mem_dc);
-                ReleaseDC(0, screen_dc);
-                return 0;
-            }
-            let bmi = BitmapInfo {
-                bmi_header: BitmapInfoHeader {
-                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: max_w,
-                    bi_height: -max_h,
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: BI_RGB,
-                    bi_size_image: 0,
-                    bi_x_pels_per_meter: 0,
-                    bi_y_pels_per_meter: 0,
-                    bi_clr_used: 0,
-                    bi_clr_important: 0,
-                },
-                bmi_colors: [0],
-            };
-            let mut bits: *mut u8 = ptr::null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-            if dib == 0 || bits.is_null() {
-                if dib != 0 {
-                    DeleteObject(dib);
-                }
-                DeleteObject(font);
-                DeleteDC(mem_dc);
-                ReleaseDC(0, screen_dc);
-                return 0;
-            }
-            let total_bytes = (max_w as usize) * (max_h as usize) * 4;
+            )
+        };
+        if font_raw == 0 {
+            return 0;
+        }
+        let font = GdiObjectGuard(font_raw);
+
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: max_w,
+                bi_height: -max_h,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let mut bits: *mut u8 = ptr::null_mut();
+        // SAFETY: `mem_dc.0` is a valid compatible DC, `bmi` defines a positive top-down 32-bpp
+        // DIB (`max_w > 4`, `max_h > 4`), and `dib_raw` owns the `bits` buffer until `dib` drops.
+        let dib_raw = unsafe {
+            CreateDIBSection(
+                mem_dc.0,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        let dib = GdiObjectGuard(dib_raw);
+        if dib.0 == 0 || bits.is_null() {
+            return 0;
+        }
+        let Some(total_bytes) = (max_w as usize)
+            .checked_mul(max_h as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return 0;
+        };
+
+        let _sel_bmp = SelectedGdiGuard::select(mem_dc.0, dib.0);
+        let _sel_font = SelectedGdiGuard::select(mem_dc.0, font.0);
+
+        let flags = if center {
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+        } else {
+            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS
+        };
+
+        // SAFETY: `bits` points to `total_bytes` initialized/writable bytes inside the active
+        // DIB section (`dib` outlives `slice`), and `wide_text` is valid for its length.
+        unsafe {
             ptr::write_bytes(bits, 0, total_bytes);
-            let old_bmp = SelectObject(mem_dc, dib);
-            let old_font = SelectObject(mem_dc, font);
-            SetBkMode(mem_dc, TRANSPARENT);
-            SetTextColor(mem_dc, 0x00FF_FFFF);
+            SetBkMode(mem_dc.0, TRANSPARENT);
+            SetTextColor(mem_dc.0, 0x00FF_FFFF);
 
             let mut calc_rc = WinRect {
                 left: 0,
@@ -1357,13 +1448,8 @@ mod win32_text {
                 right: max_w,
                 bottom: max_h,
             };
-            let flags = if center {
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
-            } else {
-                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS
-            };
             DrawTextW(
-                mem_dc,
+                mem_dc.0,
                 wide_text.as_ptr(),
                 wide_text.len() as i32,
                 &mut calc_rc,
@@ -1378,7 +1464,7 @@ mod win32_text {
                 bottom: max_h,
             };
             DrawTextW(
-                mem_dc,
+                mem_dc.0,
                 wide_text.as_ptr(),
                 wide_text.len() as i32,
                 &mut draw_rc,
@@ -1408,13 +1494,6 @@ mod win32_text {
                     }
                 }
             }
-
-            SelectObject(mem_dc, old_font);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(dib);
-            DeleteObject(font);
-            DeleteDC(mem_dc);
-            ReleaseDC(0, screen_dc);
             measured_w
         }
     }

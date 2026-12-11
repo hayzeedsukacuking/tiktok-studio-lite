@@ -1,8 +1,10 @@
 pub mod algorithm;
+pub mod authenticode;
 pub mod bridge_client;
 pub mod engine_updater;
 pub mod runtime_guard;
 pub mod session_import;
+pub mod win32_util;
 
 pub use bridge_client::SUPPORTED_RUNTIME_VERSIONS;
 

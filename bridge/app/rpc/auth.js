@@ -9,6 +9,7 @@ module.exports = function createAuthRpcHandlers(ctx) {
     http,
     https,
     injectClientSecretIntoQrUrl,
+    liveIm,
     path,
     qrStatusPriority,
     session,
@@ -22,15 +23,57 @@ module.exports = function createAuthRpcHandlers(ctx) {
   'auth.getStatus': async () => buildAuthStatus(),
 
   'auth.logout': async () => {
-    const cookies = await session.defaultSession.cookies.get({});
+    if (liveIm && typeof liveIm.stop === 'function') {
+      try {
+        liveIm.stop();
+      } catch {
+        // Best-effort IM teardown during logout.
+      }
+    }
+    const def = session.defaultSession;
+    const cookies = await def.cookies.get({});
     for (const c of cookies) {
       const host = (c.domain || 'www.tiktok.com').replace(/^\./, '');
-      await session.defaultSession.cookies
+      await def.cookies
         .remove(`https://${host}${c.path || '/'}`, c.name)
-        .catch(() => {});
+        .catch(() => {
+          // Ignore already-removed or non-HTTPS cookie variants; clearStorageData wipes the rest.
+        });
+    }
+    // Wipe all TikTok auth storage in defaultSession ONLY (never touch persist:browser-sources).
+    if (typeof def.clearStorageData === 'function') {
+      await def
+        .clearStorageData({
+          storages: [
+            'cookies',
+            'filesystem',
+            'indexdb',
+            'localstorage',
+            'shadercache',
+            'websql',
+            'serviceworkers',
+            'cachestorage',
+          ],
+        })
+        .catch(() => {
+          // Best-effort full session storage wipe on logout.
+        });
+    }
+    if (typeof def.clearAuthCache === 'function') {
+      await def.clearAuthCache().catch(() => {
+        // Best-effort HTTP auth cache wipe.
+      });
+    }
+    if (typeof def.clearCache === 'function') {
+      await def.clearCache().catch(() => {
+        // Best-effort HTTP cache wipe.
+      });
     }
     state.recentPassportSetCookies = [];
-    await session.defaultSession.cookies.flushStore().catch(() => {});
+    state.userRegion = '';
+    await def.cookies.flushStore().catch(() => {
+      // Best-effort flush to SQLite cookie store.
+    });
     return { loggedIn: false };
   },
 

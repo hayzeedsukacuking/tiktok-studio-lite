@@ -44,7 +44,7 @@ impl StudioLiteApp {
         if let Some(old) = self.bridge.take() {
             old.shutdown();
         }
-        let dst = self.project_root.join(".userdata");
+        let dst = self.userdata_dir();
         match copy_original_session_storage(&orig_dir, &dst) {
             Ok(_) => {
                 self.error_banner = None;
