@@ -34,6 +34,7 @@ foreach ($rootFile in @("README.md", "LICENSE", "NOTICE")) {
 Add-PayloadFile (Join-Path $ProjectRoot "bridge\stage_runtime.ps1") "bridge/stage_runtime.ps1"
 Add-PayloadFile (Join-Path $ProjectRoot "bridge\app\bridge.js") "bridge/app/bridge.js"
 Add-PayloadFile (Join-Path $ProjectRoot "bridge\app\protocol_core.js") "bridge/app/protocol_core.js"
+Add-PayloadFile (Join-Path $ProjectRoot "bridge\app\browser_source_preload.js") "bridge/app/browser_source_preload.js"
 $RpcDir = Join-Path $ProjectRoot "bridge\app\rpc"
 if (Test-Path $RpcDir) {
     foreach ($f in (Get-ChildItem -Path $RpcDir -Recurse -File)) {

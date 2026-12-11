@@ -417,26 +417,10 @@ fn send_pipe_hello(file: &mut File, secret: &str, pipe_label: &str) -> Result<()
 
 pub fn ensure_runtime_staged(project_root: &Path, source_dir: &Path) -> Result<PathBuf, String> {
     let runtime_exe = project_root.join(".runtime").join("TikTok LIVE Studio.exe");
-    let bridge_js_src = project_root.join("bridge").join("app").join("bridge.js");
-    let bridge_js_dst = project_root
-        .join(".runtime")
-        .join("resources")
-        .join("app")
-        .join("bridge.js");
 
     if !runtime_needs_restage(project_root, source_dir) {
         // Same TikTok LIVE Studio version already staged: keep bridge JS synced cheaply
-        let _ = std::fs::copy(&bridge_js_src, &bridge_js_dst);
-        let proto_core_src = project_root
-            .join("bridge")
-            .join("app")
-            .join("protocol_core.js");
-        let proto_core_dst = project_root
-            .join(".runtime")
-            .join("resources")
-            .join("app")
-            .join("protocol_core.js");
-        let _ = std::fs::copy(proto_core_src, proto_core_dst);
+        sync_bridge_js_into_runtime(project_root);
         return Ok(runtime_exe);
     }
 
@@ -478,7 +462,7 @@ pub fn sync_bridge_js_into_runtime(project_root: &Path) {
     if !app_dst.is_dir() {
         return;
     }
-    for fname in ["bridge.js", "protocol_core.js"] {
+    for fname in ["bridge.js", "protocol_core.js", "browser_source_preload.js"] {
         let src = project_root.join("bridge").join("app").join(fname);
         let dst = app_dst.join(fname);
         if src.is_file() {

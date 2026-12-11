@@ -20,6 +20,11 @@ const {
   dispatchRpcLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  normalizeConsoleMessageArgs,
+  BROWSER_DEBUG_LOG_MAX_BYTES,
+  BROWSER_DEBUG_LOG_KEEP_BYTES,
+  truncateDebugLogBuffer,
+  buildBrowserVisibilityOverrideScript,
   orderVisualIdsTopToBottom,
   DEFAULT_AUDIO_DEVICE_ID,
   isDefaultAudioDeviceId,
@@ -2900,6 +2905,18 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       const logDebug = (msg) => {
         try {
           fs.appendFileSync(debugLogPath, `[${new Date().toISOString()}] ${msg}\n`);
+          const st = fs.statSync(debugLogPath);
+          if (st.size > BROWSER_DEBUG_LOG_MAX_BYTES) {
+            const raw = fs.readFileSync(debugLogPath);
+            const trimmed = truncateDebugLogBuffer(
+              raw,
+              BROWSER_DEBUG_LOG_MAX_BYTES,
+              BROWSER_DEBUG_LOG_KEEP_BYTES
+            );
+            if (trimmed) {
+              fs.writeFileSync(debugLogPath, trimmed);
+            }
+          }
         } catch {}
       };
       try {
@@ -2917,8 +2934,20 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           offscreen: true,
           contextIsolation: true,
           nodeIntegration: false,
+          sandbox: false,
           backgroundThrottling: false,
+          preload: path.join(__dirname, 'browser_source_preload.js'),
         },
+      });
+      try {
+        win.webContents.setBackgroundThrottling(false);
+      } catch (e) {
+        logDebug(`setBackgroundThrottling err=${String(e)}`);
+      }
+      win.webContents.on('console-message', (...args) => {
+        const c = normalizeConsoleMessageArgs(...args);
+        const loc = c.sourceId ? ` (${c.sourceId}:${c.line})` : c.line ? ` (line ${c.line})` : '';
+        logDebug(`console[${c.level}] ${c.message}${loc}`);
       });
       win.webContents.on('render-process-gone', (_e, details) => {
         logDebug(`render-process-gone reason=${details && details.reason} exitCode=${details && details.exitCode}`);
@@ -2987,7 +3016,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
             visualId: rec.visualId,
             path: targetPath,
           })
-            .catch(() => {})
+            .catch((err) => {
+              logDebug(`SetFile err=${String(err)}`);
+            })
             .finally(() => {
               rec.paintInflight = false;
               if (rec.pendingPng && state.browserWindows.get(clientId) === rec) {
@@ -3007,7 +3038,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           const png = image.toPNG();
           if (png && png.length > 0) {
             rec.paintCount += 1;
-            if (rec.paintCount <= 5) {
+            if (rec.paintCount <= 5 || rec.paintCount % 100 === 0) {
               const sz = image.getSize();
               logDebug(`${tag} #${rec.paintCount} ${sz.width}x${sz.height} bytes=${png.length}`);
             }
@@ -3020,6 +3051,20 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       win.webContents.on('dom-ready', () => {
         logDebug('dom-ready');
         if (!win.isDestroyed()) {
+          win.webContents
+            .executeJavaScript(buildBrowserVisibilityOverrideScript())
+            .then((vis) => {
+              if (vis && vis.error) {
+                logDebug(`visibility override err=${vis.error}`);
+              } else {
+                logDebug(
+                  `visibility before=${vis && vis.before} after=${vis && vis.after} hasFocus=${vis && vis.hasFocus}`
+                );
+              }
+            })
+            .catch((err) => {
+              logDebug(`visibility override err=${String(err)}`);
+            });
           win.webContents
             .insertCSS('html, body { background: transparent !important; overflow: hidden !important; }')
             .catch(() => {});

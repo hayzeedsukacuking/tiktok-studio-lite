@@ -3629,6 +3629,133 @@ function validateBrowserSourceUrl(raw) {
   }
 }
 
+const CONSOLE_MESSAGE_LEVELS = Object.freeze({
+  0: 'verbose',
+  1: 'info',
+  2: 'warn',
+  3: 'error',
+});
+
+// Supports both legacy Electron `console-message` signature (event, level, message, line, sourceId)
+// and newer Electron object signature (eventWithLevelAndMessage).
+function normalizeConsoleMessageArgs(event, level, message, line, sourceId) {
+  let rawLevel = level;
+  let rawMessage = message;
+  let rawLine = line;
+  let rawSourceId = sourceId;
+
+  if (
+    rawMessage === undefined &&
+    event &&
+    typeof event === 'object' &&
+    ('message' in event || 'level' in event)
+  ) {
+    rawLevel = event.level;
+    rawMessage = event.message;
+    rawLine = event.lineNumber !== undefined ? event.lineNumber : event.line;
+    rawSourceId = event.sourceId;
+  }
+
+  let levelName;
+  if (typeof rawLevel === 'number' && Number.isFinite(rawLevel)) {
+    levelName = CONSOLE_MESSAGE_LEVELS[rawLevel] || String(rawLevel);
+  } else {
+    const s = String(rawLevel === undefined || rawLevel === null ? 'info' : rawLevel)
+      .trim()
+      .toLowerCase();
+    levelName = s === 'warning' ? 'warn' : s || 'info';
+  }
+
+  const parsedLine = Number(rawLine);
+  return {
+    level: levelName,
+    message: String(rawMessage === undefined || rawMessage === null ? '' : rawMessage),
+    line: Number.isFinite(parsedLine) && parsedLine >= 0 ? Math.trunc(parsedLine) : 0,
+    sourceId: String(rawSourceId === undefined || rawSourceId === null ? '' : rawSourceId),
+  };
+}
+
+const BROWSER_DEBUG_LOG_MAX_BYTES = 1024 * 1024;
+const BROWSER_DEBUG_LOG_KEEP_BYTES = 256 * 1024;
+const BROWSER_DEBUG_LOG_TRUNCATED_HEADER = Buffer.from('[log truncated]\n', 'utf8');
+
+function truncateDebugLogBuffer(
+  buf,
+  maxBytes = BROWSER_DEBUG_LOG_MAX_BYTES,
+  keepBytes = BROWSER_DEBUG_LOG_KEEP_BYTES
+) {
+  const input = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ''), 'utf8');
+  if (input.length <= maxBytes) {
+    return null;
+  }
+  const safeKeep = Math.max(0, Math.min(keepBytes, maxBytes - BROWSER_DEBUG_LOG_TRUNCATED_HEADER.length));
+  let tail = safeKeep > 0 ? input.subarray(Math.max(0, input.length - safeKeep)) : Buffer.alloc(0);
+  const firstNl = tail.indexOf(0x0a);
+  if (firstNl >= 0 && firstNl + 1 < tail.length) {
+    tail = tail.subarray(firstNl + 1);
+  }
+  return Buffer.concat([BROWSER_DEBUG_LOG_TRUNCATED_HEADER, tail]);
+}
+
+function buildBrowserVisibilityOverrideScript() {
+  return `(() => {
+    try {
+      const before = typeof document !== 'undefined' ? String(document.visibilityState) : 'unknown';
+      const defineVisible = (target) => {
+        if (!target) return;
+        try {
+          Object.defineProperty(target, 'visibilityState', {
+            configurable: true,
+            get: () => 'visible',
+          });
+        } catch {}
+        try {
+          Object.defineProperty(target, 'hidden', {
+            configurable: true,
+            get: () => false,
+          });
+        } catch {}
+        try {
+          Object.defineProperty(target, 'webkitVisibilityState', {
+            configurable: true,
+            get: () => 'visible',
+          });
+        } catch {}
+        try {
+          Object.defineProperty(target, 'webkitHidden', {
+            configurable: true,
+            get: () => false,
+          });
+        } catch {}
+        try {
+          Object.defineProperty(target, 'hasFocus', {
+            configurable: true,
+            value: () => true,
+          });
+        } catch {}
+      };
+      defineVisible(typeof Document !== 'undefined' ? Document.prototype : null);
+      defineVisible(typeof document !== 'undefined' ? document : null);
+      if (typeof document !== 'undefined' && typeof Event === 'function') {
+        try {
+          document.dispatchEvent(new Event('visibilitychange'));
+        } catch {}
+      }
+      return {
+        before,
+        after: typeof document !== 'undefined' ? String(document.visibilityState) : 'unknown',
+        hidden: typeof document !== 'undefined' ? Boolean(document.hidden) : null,
+        hasFocus:
+          typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+            ? Boolean(document.hasFocus())
+            : null,
+      };
+    } catch (e) {
+      return { before: 'error', after: 'error', hidden: null, hasFocus: null, error: String(e) };
+    }
+  })();`;
+}
+
 // OBS / studio-app stores scene layers bottom-to-top (`layers[len-1]` is the top row in Sources
 // and renders on top). MediaSDK `ls_layout.ResetOrder` expects front-to-back (`visualIds[0]`
 // renders on top), so we reverse before sending.
@@ -3715,5 +3842,10 @@ module.exports = {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  normalizeConsoleMessageArgs,
+  BROWSER_DEBUG_LOG_MAX_BYTES,
+  BROWSER_DEBUG_LOG_KEEP_BYTES,
+  truncateDebugLogBuffer,
+  buildBrowserVisibilityOverrideScript,
   orderVisualIdsTopToBottom,
 };

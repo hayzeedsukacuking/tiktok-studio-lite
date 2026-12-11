@@ -223,6 +223,7 @@ $RuntimePkg = @{
 
 Copy-Item -Path (Join-Path $ProjectRoot "bridge\app\bridge.js") -Destination (Join-Path $AppDst "bridge.js") -Force
 Copy-Item -Path (Join-Path $ProjectRoot "bridge\app\protocol_core.js") -Destination (Join-Path $AppDst "protocol_core.js") -Force
+Copy-Item -Path (Join-Path $ProjectRoot "bridge\app\browser_source_preload.js") -Destination (Join-Path $AppDst "browser_source_preload.js") -Force
 $RpcSrc = Join-Path $ProjectRoot "bridge\app\rpc"
 if (Test-Path $RpcSrc) {
     Copy-DirStandalone $RpcSrc (Join-Path $AppDst "rpc") $true

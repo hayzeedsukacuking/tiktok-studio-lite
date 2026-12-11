@@ -1387,7 +1387,7 @@ pub fn install_or_update_engine_from_cdn(
     std::fs::write(app_dst.join("package.json"), runtime_pkg)
         .map_err(|e| format!("Failed writing runtime package.json: {e}"))?;
 
-    for fname in ["bridge.js", "protocol_core.js"] {
+    for fname in ["bridge.js", "protocol_core.js", "browser_source_preload.js"] {
         let src = project_root.join("bridge").join("app").join(fname);
         if !src.is_file() {
             let _ = std::fs::remove_dir_all(&staging_dir);

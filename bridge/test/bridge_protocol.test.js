@@ -70,6 +70,9 @@ const {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  normalizeConsoleMessageArgs,
+  truncateDebugLogBuffer,
+  buildBrowserVisibilityOverrideScript,
   orderVisualIdsTopToBottom,
 } = require('../app/protocol_core.js');
 const {
@@ -2165,4 +2168,73 @@ test('orderVisualIdsTopToBottom reverses bottom-to-top OBS layers for MediaSDK R
   const topToBottom = orderVisualIdsTopToBottom(bottomToTop);
   assert.deepEqual(topToBottom, ['display_capture_top', 'game_capture_bottom']);
   assert.deepEqual(bottomToTop, ['game_capture_bottom', 'display_capture_top']);
+});
+
+test('normalizeConsoleMessageArgs handles legacy positional and modern Electron event shapes', () => {
+  const legacy = normalizeConsoleMessageArgs({}, 2, 'Ably reconnecting', 42, 'https://sociabuzz.com/app.js');
+  assert.deepEqual(legacy, {
+    level: 'warn',
+    message: 'Ably reconnecting',
+    line: 42,
+    sourceId: 'https://sociabuzz.com/app.js',
+  });
+
+  const legacyErr = normalizeConsoleMessageArgs({}, 3, 'Uncaught ReferenceError', 0, '');
+  assert.deepEqual(legacyErr, {
+    level: 'error',
+    message: 'Uncaught ReferenceError',
+    line: 0,
+    sourceId: '',
+  });
+
+  const modern = normalizeConsoleMessageArgs({
+    level: 'warning',
+    message: 'hidden, suara baru ikut muted.',
+    lineNumber: 128,
+    sourceId: 'https://sociabuzz.com/pro/tribe/alert1/v3',
+  });
+  assert.deepEqual(modern, {
+    level: 'warn',
+    message: 'hidden, suara baru ikut muted.',
+    line: 128,
+    sourceId: 'https://sociabuzz.com/pro/tribe/alert1/v3',
+  });
+
+  const modernLineAlias = normalizeConsoleMessageArgs({
+    level: 'info',
+    message: 'connected',
+    line: 7,
+    sourceId: 'widget.js',
+  });
+  assert.deepEqual(modernLineAlias, {
+    level: 'info',
+    message: 'connected',
+    line: 7,
+    sourceId: 'widget.js',
+  });
+});
+
+test('truncateDebugLogBuffer returns null under limit and keeps tail with marker over limit', () => {
+  const small = Buffer.from('line1\nline2\n', 'utf8');
+  assert.equal(truncateDebugLogBuffer(small, 1024, 256), null);
+
+  const lines = [];
+  for (let i = 0; i < 100; i += 1) {
+    lines.push(`entry-${String(i).padStart(3, '0')}: payload-data-here`);
+  }
+  const big = Buffer.from(lines.join('\n') + '\n', 'utf8');
+  const trimmed = truncateDebugLogBuffer(big, 512, 200);
+  assert.ok(Buffer.isBuffer(trimmed));
+  assert.ok(trimmed.length <= 512);
+  const text = trimmed.toString('utf8');
+  assert.ok(text.startsWith('[log truncated]\n'));
+  assert.ok(text.includes('entry-099: payload-data-here'));
+  assert.ok(!text.includes('entry-000: payload-data-here'));
+});
+
+test('buildBrowserVisibilityOverrideScript overrides visibilityState, hidden, and hasFocus', () => {
+  const script = buildBrowserVisibilityOverrideScript();
+  assert.ok(script.includes("'visible'"));
+  assert.ok(script.includes('visibilitychange'));
+  assert.ok(script.includes('hasFocus'));
 });
