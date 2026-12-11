@@ -497,6 +497,7 @@ type ResizedImageKey = (String, u32, u32, (i32, i32, i32, i32));
 #[derive(Default)]
 pub struct PreviewImageCache {
     originals: HashMap<String, RgbaImage>,
+    file_meta: HashMap<String, (Option<std::time::SystemTime>, u64)>,
     resized: HashMap<ResizedImageKey, RgbaImage>,
     #[cfg(target_os = "windows")]
     gdi_primary: win32_gdi::GdiScratchDib,
@@ -508,11 +509,13 @@ impl PreviewImageCache {
     #[cfg(test)]
     pub fn put_original(&mut self, key: String, image: RgbaImage) {
         self.resized.retain(|(k, _, _, _), _| k != &key);
+        self.file_meta.remove(&key);
         self.originals.insert(key, image);
     }
 
     pub fn invalidate_path(&mut self, path: &str) {
         self.originals.remove(path);
+        self.file_meta.remove(path);
         self.resized.retain(|(k, _, _, _), _| k != path);
     }
 
@@ -520,6 +523,7 @@ impl PreviewImageCache {
     pub fn trim_memory(&mut self) {
         self.originals.clear();
         self.originals.shrink_to_fit();
+        self.file_meta.clear();
         self.resized.clear();
         self.resized.shrink_to_fit();
         #[cfg(target_os = "windows")]
@@ -540,6 +544,15 @@ impl PreviewImageCache {
     ) -> Option<&RgbaImage> {
         if path.is_empty() || dst_w == 0 || dst_h == 0 {
             return None;
+        }
+        // Reload automatically when dynamic frame files (e.g. Browser Source latest PNG) change on disk.
+        if let Ok(meta) = std::fs::metadata(path) {
+            let sig = (meta.modified().ok(), meta.len());
+            if self.file_meta.get(path) != Some(&sig) {
+                self.originals.remove(path);
+                self.resized.retain(|(k, _, _, _), _| k != path);
+                self.file_meta.insert(path.to_string(), sig);
+            }
         }
         if !self.originals.contains_key(path) {
             let bytes = std::fs::read(path).ok()?;

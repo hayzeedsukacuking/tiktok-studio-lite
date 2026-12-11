@@ -352,6 +352,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
         showCursor: layer.showCursor !== false,
         forceWinrt: layer.forceWinrt !== false,
         forbidGameInject: Boolean(layer.forbidGameInject),
+        browserMuted: normKind === 'browser' ? Boolean(layer.payload && layer.payload.muted) : false,
+        browserCss: normKind === 'browser' ? String((layer.payload && layer.payload.customCss) || '') : '',
+        browserDims:
+          normKind === 'browser'
+            ? `${Number(layer.sourceWidth) || 800}x${Number(layer.sourceHeight) || 600}@${Number(layer.cameraFps) || 20}`
+            : '',
       });
 
       let existing = state.visualLayerMap.get(clientId);

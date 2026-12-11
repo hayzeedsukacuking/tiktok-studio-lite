@@ -2989,7 +2989,7 @@ impl StudioLiteApp {
     pub(super) fn spawn_native_alert_bg_picker(&self) {
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
             let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
             studio_core::hide_console_window(&mut cmd);
             if let Ok(out) = cmd

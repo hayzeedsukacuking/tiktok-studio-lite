@@ -136,13 +136,14 @@ for (const [flag, val] of [
   ['disable-extensions', null],
   ['disable-speech-api', null],
   ['disable-default-apps', null],
+  ['autoplay-policy', 'no-user-gesture-required'],
   [
     'disable-features',
     'MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess',
   ],
   ['disk-cache-size', '1048576'],
   ['media-cache-size', '1048576'],
-  ['renderer-process-limit', '1'],
+  ['renderer-process-limit', '2'],
 ]) {
   if (val === null) {
     app.commandLine.appendSwitch(flag);
@@ -2723,6 +2724,11 @@ function destroyBrowserSource(clientId) {
   const rec = state.browserWindows.get(clientId);
   if (!rec) return;
   state.browserWindows.delete(clientId);
+  if (rec.flushTimer) {
+    clearTimeout(rec.flushTimer);
+    rec.flushTimer = null;
+  }
+  rec.pendingPng = null;
   try {
     if (rec.win && !rec.win.isDestroyed()) {
       rec.win.destroy();
@@ -2878,6 +2884,8 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       createParam: {
         materialParam: {
           path: slot0,
+          size: { x: bw, y: bh },
+          loop: true,
         },
       },
     });
@@ -2892,12 +2900,16 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         backgroundColor: '#00000000',
         webPreferences: {
           offscreen: true,
+          partition: 'persist:browser_sources',
           contextIsolation: true,
           nodeIntegration: false,
           sandbox: true,
           backgroundThrottling: false,
         },
       });
+      win.webContents.setUserAgent(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+      );
       win.webContents.setFrameRate(bfps);
       win.webContents.setAudioMuted(muted);
       const rec = {
@@ -2906,49 +2918,90 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         slot: 1,
         lastPaintAt: 0,
         paintInflight: false,
+        pendingPng: null,
+        flushTimer: null,
         url: validUrl,
       };
       state.browserWindows.set(clientId, rec);
 
       const minIntervalMs = Math.max(33, Math.floor(1000 / bfps));
+      const flushPng = () => {
+        if (shuttingDown || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
+          return;
+        }
+        const png = rec.pendingPng;
+        if (!png || png.length === 0) return;
+        const elapsed = Date.now() - rec.lastPaintAt;
+        if (elapsed < minIntervalMs) {
+          if (!rec.flushTimer) {
+            rec.flushTimer = setTimeout(() => {
+              rec.flushTimer = null;
+              flushPng();
+            }, minIntervalMs - elapsed);
+          }
+          return;
+        }
+        rec.pendingPng = null;
+        rec.lastPaintAt = Date.now();
+        rec.paintInflight = true;
+        try {
+          const targetPath = rec.slot === 0 ? slot0 : slot1;
+          rec.slot = rec.slot === 0 ? 1 : 0;
+          fs.writeFileSync(targetPath, png);
+          const tmpLatest = `${latestPath}.tmp`;
+          try {
+            fs.writeFileSync(tmpLatest, png);
+            fs.renameSync(tmpLatest, latestPath);
+          } catch {}
+          callMediaSdk('ls_image.SetFile', {
+            visualId: rec.visualId,
+            path: targetPath,
+          })
+            .catch(() => {})
+            .finally(() => {
+              rec.paintInflight = false;
+              if (rec.pendingPng && state.browserWindows.get(clientId) === rec) {
+                flushPng();
+              }
+            });
+          return;
+        } catch {}
+        rec.paintInflight = false;
+      };
+
+      const enqueueImageFrame = (image) => {
+        if (shuttingDown || state.browserWindows.get(clientId) !== rec || !image) return;
+        try {
+          const png = image.toPNG();
+          if (png && png.length > 0) {
+            rec.pendingPng = png;
+            flushPng();
+          }
+        } catch {}
+      };
+
       win.webContents.on('dom-ready', () => {
         if (customCss && !win.isDestroyed()) {
           win.webContents.insertCSS(customCss).catch(() => {});
         }
       });
+      win.webContents.on('did-finish-load', () => {
+        if (shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) return;
+        win.webContents
+          .capturePage()
+          .then((img) => enqueueImageFrame(img))
+          .catch(() => {});
+      });
+      win.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
+        if (code === -3) return;
+        sendEvent('bridge.warn', {
+          stage: 'browserSource',
+          layerId: clientId,
+          message: `Browser source load failed (${code}: ${desc}) for ${failedUrl || validUrl}`,
+        });
+      });
       win.webContents.on('paint', (_evt, _dirty, image) => {
-        if (shuttingDown || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
-          return;
-        }
-        const now = Date.now();
-        if (now - rec.lastPaintAt < minIntervalMs) {
-          return;
-        }
-        rec.lastPaintAt = now;
-        rec.paintInflight = true;
-        try {
-          const png = image.toPNG();
-          if (png && png.length > 0) {
-            const targetPath = rec.slot === 0 ? slot0 : slot1;
-            rec.slot = rec.slot === 0 ? 1 : 0;
-            fs.writeFileSync(targetPath, png);
-            const tmpLatest = `${latestPath}.tmp`;
-            try {
-              fs.writeFileSync(tmpLatest, png);
-              fs.renameSync(tmpLatest, latestPath);
-            } catch {}
-            callMediaSdk('ls_image.SetFile', {
-              visualId: rec.visualId,
-              path: targetPath,
-            })
-              .catch(() => {})
-              .finally(() => {
-                rec.paintInflight = false;
-              });
-            return;
-          }
-        } catch {}
-        rec.paintInflight = false;
+        enqueueImageFrame(image);
       });
       win.loadURL(validUrl).catch(() => {});
     }

@@ -935,7 +935,7 @@ impl StudioLiteApp {
             } else {
                 ObsIcon::Gear
             }),
-            if is_alert_layer { 510.0 } else { 440.0 },
+            if is_alert_layer { 840.0 } else { 440.0 },
             &mut open,
             |ui, inner_w| {
                 let Some(layer) = self
@@ -1207,16 +1207,13 @@ impl StudioLiteApp {
                         }
                     }
                     LayerKind::AlertBox => {
-                        egui::ScrollArea::vertical()
-                            .id_salt("alert_box_props_scroll")
-                            .max_height(360.0)
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0;
-                                ui.label(
-                                    RichText::new("Events & Display")
-                                        .strong()
-                                        .size(12.0),
-                                );
+                        let col_w = ((inner_w - 20.0) * 0.5).max(340.0);
+                        ui.horizontal_top(|ui| {
+                            // LEFT COLUMN: Events & Display + Alert Audio (Follow / Gift / Share)
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(RichText::new("Events & Display").strong().size(12.0));
                                 ui.horizontal(|ui| {
                                     if ui
                                         .checkbox(&mut layer.alert_show_follow, "Follow")
@@ -1354,10 +1351,16 @@ impl StudioLiteApp {
                                             });
                                         });
                                 }
+                            });
 
-                                ui.separator();
+                            ui.separator();
+
+                            // RIGHT COLUMN: Alert Background (Image/Color) + Custom Code (CSS) + Test buttons
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.y = 6.0;
                                 ui.label(
-                                    RichText::new("Alert Background (Image or Color)")
+                                    RichText::new("Alert Background (PNG / JPG / WEBP / GIF or Color)")
                                         .strong()
                                         .size(12.0),
                                 );
@@ -1454,8 +1457,8 @@ impl StudioLiteApp {
                                             &mut alert_feed_settings.alert_custom_css,
                                         )
                                         .code_editor()
-                                        .desired_rows(4)
-                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(5)
+                                        .desired_width(col_w)
                                         .hint_text(
                                             ":root {\n  --card-bg: rgba(18, 22, 30, 0.92);\n  --card-radius: 8px;\n  --follow-color: #00f2ea;\n  --gift-color: #facc15;\n  --share-color: #38bdf8;\n}",
                                         ),
@@ -1477,6 +1480,7 @@ impl StudioLiteApp {
                                     }
                                 });
                             });
+                        });
                     }
                     LayerKind::MobileCast => {
                         let mut cur_proto = layer
