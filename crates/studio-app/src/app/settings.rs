@@ -1232,7 +1232,7 @@ impl StudioLiteApp {
                         if ui
                             .checkbox(
                                 &mut layer.alert_preview_always,
-                                "Keep preview card visible (for positioning)",
+                                "Keep preview card visible while LIVE",
                             )
                             .changed()
                         {

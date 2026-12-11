@@ -1954,7 +1954,9 @@ fn synthesize_fallback_alert_wav(kind: crate::obs_model::LiveFeedKind) -> Vec<u8
     let notes: &[(f32, f32)] = match kind {
         crate::obs_model::LiveFeedKind::Gift => &[(987.77, 0.09), (1318.51, 0.16)], // B5 -> E6 coin chime
         crate::obs_model::LiveFeedKind::Follow => &[(880.0, 0.14)], // A5 bright ding
-        crate::obs_model::LiveFeedKind::Share => &[(783.99, 0.08), (1046.5, 0.12)], // G5 -> C6 ping
+        crate::obs_model::LiveFeedKind::Share => {
+            &[(659.25, 0.065), (880.0, 0.065), (1318.51, 0.18)] // E5 -> A5 -> E6 studio share chime
+        }
         _ => &[(880.0, 0.12)],
     };
     let mut samples: Vec<i16> = Vec::new();
@@ -1962,9 +1964,11 @@ fn synthesize_fallback_alert_wav(kind: crate::obs_model::LiveFeedKind) -> Vec<u8
         let count = ((sample_rate as f32) * dur_s) as usize;
         for i in 0..count {
             let t = (i as f32) / (sample_rate as f32);
-            let env = (1.0 - (i as f32) / (count.max(1) as f32)).powf(1.6);
-            let wave = (2.0 * std::f32::consts::PI * freq * t).sin();
-            let sample = (wave * env * 0.28 * i16::MAX as f32) as i16;
+            let attack = ((i as f32) / 140.0).min(1.0);
+            let decay = (1.0 - (i as f32) / (count.max(1) as f32)).powf(1.6);
+            let wave = (2.0 * std::f32::consts::PI * freq * t).sin()
+                + 0.22 * (4.0 * std::f32::consts::PI * freq * t).sin();
+            let sample = (wave * attack * decay * 0.24 * i16::MAX as f32) as i16;
             samples.push(sample);
         }
     }
@@ -2005,9 +2009,10 @@ pub fn resolve_live_alert_sound_path(
     }
     let default_name = match kind {
         crate::obs_model::LiveFeedKind::Gift => "coins.wav",
-        crate::obs_model::LiveFeedKind::Follow | crate::obs_model::LiveFeedKind::Share => {
-            "ding.wav"
-        }
+        crate::obs_model::LiveFeedKind::Follow => "ding.wav",
+        // TikTok LIVE Studio 1.41.2 desktop package only bundles coins.wav and ding.wav;
+        // Share uses its own distinct synthesized chime unless the user imports a custom file.
+        crate::obs_model::LiveFeedKind::Share => return None,
         _ => return None,
     };
     let og_path = project_root

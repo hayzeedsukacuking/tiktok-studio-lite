@@ -1796,6 +1796,7 @@ impl StudioLiteApp {
     pub(super) fn regenerate_generated_layer_asset(&mut self, layer_id: &str) -> bool {
         let gen_dir = self.generated_assets_dir();
         let image_cache = Arc::clone(&self.local_image_cache);
+        let is_live = self.is_live;
         let Some(layer) = self
             .active_scene_mut()
             .layers
@@ -1852,16 +1853,36 @@ impl StudioLiteApp {
             }
             LayerKind::AlertBox => {
                 let path = gen_dir.join(format!("alert_{}_0.png", layer.id));
-                let res = if layer.alert_preview_always {
-                    let sample = Self::sample_alert_item(LiveFeedKind::Follow);
+                let show_sample = layer.alert_preview_always || !is_live;
+                let res = if show_sample {
+                    let (sample_kind, alert_kind, body_text) = if layer.alert_show_follow {
+                        (
+                            LiveFeedKind::Follow,
+                            AlertKind::Follow,
+                            "New follower! Followed your channel",
+                        )
+                    } else if layer.alert_show_gift {
+                        (
+                            LiveFeedKind::Gift,
+                            AlertKind::Gift,
+                            "Sent Rose x5 (5 diamonds)",
+                        )
+                    } else {
+                        (
+                            LiveFeedKind::Share,
+                            AlertKind::Share,
+                            "Shared the LIVE stream!",
+                        )
+                    };
+                    let sample = Self::sample_alert_item(sample_kind);
                     render_alert_box_png(
                         &path,
                         &AlertCardSpec {
-                            kind: AlertKind::Follow,
+                            kind: alert_kind,
                             username: &sample.username,
-                            body_text: "New follower! Followed your channel",
-                            count: 1,
-                            diamonds: 0,
+                            body_text,
+                            count: sample.count,
+                            diamonds: sample.diamonds,
                             light_card: layer.alert_light_card,
                             avatar: None,
                         },
@@ -2026,8 +2047,18 @@ impl StudioLiteApp {
                 LiveFeedKind::Share => show_share,
                 _ => false,
             });
-            let preview_fallback = if matched.is_none() && preview_always {
-                Some(Self::sample_alert_item(LiveFeedKind::Follow))
+            // Keep a sample card visible whenever offline (!is_live) or explicitly pinned,
+            // and automatically hide to transparent while LIVE until a real alert arrives.
+            let show_idle_preview = preview_always || !self.is_live;
+            let preview_fallback = if matched.is_none() && show_idle_preview {
+                let fallback_kind = if show_follow {
+                    LiveFeedKind::Follow
+                } else if show_gift {
+                    LiveFeedKind::Gift
+                } else {
+                    LiveFeedKind::Share
+                };
+                Some(Self::sample_alert_item(fallback_kind))
             } else {
                 None
             };
@@ -2040,10 +2071,10 @@ impl StudioLiteApp {
                 .unwrap_or(false);
             let render_key = match display_item {
                 Some(it) => format!(
-                    "show:{}:{:?}:{}:{}:{}:{}",
-                    it.id, it.kind, it.count, it.diamonds, light_card, has_avatar
+                    "show:{}:{:?}:{}:{}:{}:{}:{}",
+                    it.id, it.kind, it.count, it.diamonds, light_card, has_avatar, self.is_live
                 ),
-                None => format!("empty:{light_card}"),
+                None => format!("empty:{light_card}:{}", self.is_live),
             };
             if self.alert_last_rendered_key.get(&layer_id) == Some(&render_key) {
                 continue;
