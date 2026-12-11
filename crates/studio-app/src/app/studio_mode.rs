@@ -2119,16 +2119,6 @@ impl StudioLiteApp {
                             galley,
                             TEXT_PRIMARY,
                         );
-                    } else {
-                        painter.rect_stroke(
-                            lr,
-                            CornerRadius::ZERO,
-                            Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(148, 163, 184, 45),
-                            ),
-                            StrokeKind::Inside,
-                        );
                     }
                 }
 
