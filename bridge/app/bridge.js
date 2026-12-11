@@ -21,6 +21,7 @@ const {
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
+  clampBrowserSourceDimensions,
   normalizeConsoleMessageArgs,
   BROWSER_DEBUG_LOG_MAX_BYTES,
   BROWSER_DEBUG_LOG_KEEP_BYTES,
@@ -2871,8 +2872,10 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     const clientId = String(layer.id || 'browser');
     destroyBrowserSource(clientId);
 
-    const bw = Math.max(160, Math.min(1920, Math.round(Number(layer.sourceWidth) || 800)));
-    const bh = Math.max(90, Math.min(1080, Math.round(Number(layer.sourceHeight) || 600)));
+    const { width: bw, height: bh } = clampBrowserSourceDimensions(
+      layer.sourceWidth,
+      layer.sourceHeight
+    );
     const bfps = Math.max(5, Math.min(30, Math.round(Number(layer.cameraFps) || 20)));
     const muted = Boolean(payload && payload.muted);
     const customCss = String((payload && payload.customCss) || '').trim();

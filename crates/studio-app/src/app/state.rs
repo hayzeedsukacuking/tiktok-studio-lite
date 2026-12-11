@@ -1061,6 +1061,8 @@ impl StudioLiteApp {
         }
         let win_timer_guard = WinMultimediaTimerGuard::acquire_1ms();
         let _ = disable_current_process_eco_qos();
+        let (default_browser_w, default_browser_h) =
+            default_browser_source_dimensions(profile.width, profile.height);
 
         let mut app = Self {
             project_root: project_root.clone(),
@@ -1252,8 +1254,8 @@ impl StudioLiteApp {
             add_source_mobile_proto: 1, // iOS Wireless (AirPlay)
             add_source_mobile_name: "TikTok LIVE Studio Lite".into(),
             add_source_browser_url: String::new(),
-            add_source_browser_w: 800,
-            add_source_browser_h: 600,
+            add_source_browser_w: default_browser_w,
+            add_source_browser_h: default_browser_h,
             add_source_browser_fps: 20,
             add_source_browser_muted: false,
             add_source_browser_css: String::new(),
@@ -2578,6 +2580,12 @@ impl StudioLiteApp {
             self.add_source_kind.obs_name(),
             self.active_scene().layers.len() + 1
         );
+        if self.add_source_kind == LayerKind::Browser {
+            let (bw, bh) =
+                default_browser_source_dimensions(self.profile.width, self.profile.height);
+            self.add_source_browser_w = bw;
+            self.add_source_browser_h = bh;
+        }
         self.show_add_source_modal = true;
     }
 

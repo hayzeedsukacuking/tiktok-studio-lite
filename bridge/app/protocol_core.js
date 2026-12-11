@@ -3638,6 +3638,12 @@ function sanitizeBrowserLayerId(clientId) {
   return cleaned || 'browser';
 }
 
+function clampBrowserSourceDimensions(rawWidth, rawHeight) {
+  const width = Math.max(160, Math.min(1920, Math.round(Number(rawWidth) || 800)));
+  const height = Math.max(90, Math.min(1920, Math.round(Number(rawHeight) || 600)));
+  return { width, height };
+}
+
 const CONSOLE_MESSAGE_LEVELS = Object.freeze({
   0: 'verbose',
   1: 'info',
@@ -3852,6 +3858,7 @@ module.exports = {
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
+  clampBrowserSourceDimensions,
   normalizeConsoleMessageArgs,
   BROWSER_DEBUG_LOG_MAX_BYTES,
   BROWSER_DEBUG_LOG_KEEP_BYTES,

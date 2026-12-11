@@ -71,6 +71,7 @@ const {
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
+  clampBrowserSourceDimensions,
   normalizeConsoleMessageArgs,
   truncateDebugLogBuffer,
   buildBrowserVisibilityOverrideScript,
@@ -2259,4 +2260,12 @@ test('sanitizeBrowserLayerId matches exact Rust sanitize_browser_layer_id vector
   for (const [input, expected] of cases) {
     assert.equal(sanitizeBrowserLayerId(input), expected, `mismatch for input ${JSON.stringify(input)}`);
   }
+});
+
+test('clampBrowserSourceDimensions supports 1080x1920 portrait and enforces bounds', () => {
+  assert.deepEqual(clampBrowserSourceDimensions(1080, 1920), { width: 1080, height: 1920 });
+  assert.deepEqual(clampBrowserSourceDimensions(1920, 1920), { width: 1920, height: 1920 });
+  assert.deepEqual(clampBrowserSourceDimensions(50, 40), { width: 160, height: 90 });
+  assert.deepEqual(clampBrowserSourceDimensions(3840, 2160), { width: 1920, height: 1920 });
+  assert.deepEqual(clampBrowserSourceDimensions(0, 0), { width: 800, height: 600 });
 });

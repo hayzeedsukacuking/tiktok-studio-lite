@@ -35,6 +35,16 @@ pub fn browser_frame_latest_path(userdata_dir: &Path, layer_id: &str) -> PathBuf
         .join(format!("browser_{safe_id}_latest.png"))
 }
 
+/// Default dimensions for a new Browser Source: full-canvas 1080x1920 on portrait profiles,
+/// 800x600 on landscape or square profiles.
+pub fn default_browser_source_dimensions(canvas_w: i32, canvas_h: i32) -> (u32, u32) {
+    if canvas_h > canvas_w {
+        (1080, 1920)
+    } else {
+        (800, 600)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerKind {
     Monitor,

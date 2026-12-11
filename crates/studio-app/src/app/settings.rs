@@ -347,7 +347,7 @@ impl StudioLiteApp {
                             ui.label(RichText::new("Height").color(TEXT_SECONDARY).size(11.5));
                             ui.add(
                                 egui::DragValue::new(&mut self.add_source_browser_h)
-                                    .range(90..=1080)
+                                    .range(90..=1920)
                                     .suffix(" px"),
                             );
                             ui.add_space(6.0);
@@ -558,7 +558,7 @@ impl StudioLiteApp {
                     let url = self.add_source_browser_url.trim().to_string();
                     if url.starts_with("http://") || url.starts_with("https://") {
                         let bw = self.add_source_browser_w.clamp(160, 1920) as f32;
-                        let bh = self.add_source_browser_h.clamp(90, 1080) as f32;
+                        let bh = self.add_source_browser_h.clamp(90, 1920) as f32;
                         let bfps = self.add_source_browser_fps.clamp(5, 30);
                         let id = next_unique_id("browser");
                         let fit_w = bw.min(cw);
@@ -1112,7 +1112,7 @@ impl StudioLiteApp {
                             .unwrap_or("")
                             .to_string();
                         let mut cur_w = (layer.source_width.round() as u32).clamp(160, 1920);
-                        let mut cur_h = (layer.source_height.round() as u32).clamp(90, 1080);
+                        let mut cur_h = (layer.source_height.round() as u32).clamp(90, 1920);
                         let mut changed = false;
 
                         ui.label(RichText::new("URL").color(TEXT_SECONDARY).size(12.0));
@@ -1143,7 +1143,7 @@ impl StudioLiteApp {
                             if ui
                                 .add(
                                     egui::DragValue::new(&mut cur_h)
-                                        .range(90..=1080)
+                                        .range(90..=1920)
                                         .suffix(" px"),
                                 )
                                 .changed()

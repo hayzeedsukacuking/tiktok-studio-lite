@@ -1277,4 +1277,12 @@ mod tests {
         };
         assert_eq!(img.to_bridge_json()["imagePath"], "C:\\art\\logo.png");
     }
+
+    #[test]
+    fn default_browser_source_dimensions_matches_canvas_orientation() {
+        assert_eq!(default_browser_source_dimensions(1080, 1920), (1080, 1920));
+        assert_eq!(default_browser_source_dimensions(720, 1280), (1080, 1920));
+        assert_eq!(default_browser_source_dimensions(1920, 1080), (800, 600));
+        assert_eq!(default_browser_source_dimensions(1080, 1080), (800, 600));
+    }
 }

@@ -2067,13 +2067,7 @@ impl StudioLiteApp {
                     }
                 }
                 AddSourceChoice::Layer(kind) => {
-                    self.add_source_kind = kind;
-                    self.add_source_idx = 0;
-                    self.add_source_name = format!(
-                        "{} {}",
-                        kind.obs_name(),
-                        self.active_scene().layers.len() + 1
-                    );
+                    self.open_add_source_modal_for(kind);
                     if matches!(
                         kind,
                         LayerKind::Monitor
@@ -2083,7 +2077,6 @@ impl StudioLiteApp {
                     ) {
                         self.refresh_sources_silent();
                     }
-                    self.show_add_source_modal = true;
                 }
                 AddSourceChoice::Audio(kind) => {
                     self.add_audio_kind = kind;
