@@ -13,7 +13,8 @@ Lightweight Rust desktop client with an OBS layout powered by TikTok's official 
 - **Direct TikTok Login**: Sign in via QR Code, Official Browser, or Session Import (no Stream Key).
 - **OBS Workspace & HD Icons**: Multi-layer canvas, 5-dock layout, Studio Mode, filters, custom hotkeys, and 4x4 SSAA HD icons.
 - **Scene Transitions**: 60 FPS preview and native MediaSDK GPU transitions (`Cut`, `Fade`, `Slide`, `Swipe`, `Fade to Color`).
-- **Live Feed**: Real-time chat, gifts, follows, likes, joins, host replies, and profile avatars.
+- **Live Feed & Alert Box**: Real-time chat, gifts, follows, shares, likes, joins, host replies, profile avatars, pop-out window, on-screen Alert Box source, and OG/custom alert sounds.
+- **Browser Source**: Offscreen transparent web overlay source for SociaBuzz, Saweria, StreamElements, and custom URLs.
 - **Auto-Sync & Dynamic Resize**: Low-latency ABR, automatic delay resync, and live game resize sync.
 - **Smooth Preview & Gaming**: 30-60 FPS preview, low-latency NVENC, EcoQoS bypass, auto-default Windows audio, local recording, Game tags, and Boost Cards.
 
