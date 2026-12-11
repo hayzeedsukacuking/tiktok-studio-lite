@@ -1803,7 +1803,6 @@ impl StudioLiteApp {
     pub(super) fn regenerate_generated_layer_asset(&mut self, layer_id: &str) -> bool {
         let gen_dir = self.generated_assets_dir();
         let image_cache = Arc::clone(&self.local_image_cache);
-        let is_live = self.is_live;
         let bg_path = self
             .profile
             .live_feed_settings
@@ -1889,7 +1888,7 @@ impl StudioLiteApp {
             }
             LayerKind::AlertBox => {
                 let path = gen_dir.join(format!("alert_{}_0.png", layer.id));
-                let show_sample = layer.alert_preview_always || !is_live;
+                let show_sample = layer.alert_preview_always;
                 let res = if show_sample {
                     let (sample_kind, alert_kind, body_text) = if layer.alert_show_follow {
                         (
@@ -2114,9 +2113,9 @@ impl StudioLiteApp {
                 LiveFeedKind::Share => show_share,
                 _ => false,
             });
-            // Keep a sample card visible whenever offline (!is_live) or explicitly pinned,
-            // and automatically hide to transparent while LIVE until a real alert arrives.
-            let show_idle_preview = preview_always || !self.is_live;
+            // Keep Alert Box cleanly transparent when idle (both offline and LIVE) unless the user
+            // clicks Test, receives a real Follow/Gift/Share, or pins "Keep preview visible".
+            let show_idle_preview = preview_always;
             let preview_fallback = if matched.is_none() && show_idle_preview {
                 let fallback_kind = if show_follow {
                     LiveFeedKind::Follow

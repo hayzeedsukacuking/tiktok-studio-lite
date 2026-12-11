@@ -1251,7 +1251,7 @@ impl StudioLiteApp {
                                     if ui
                                         .checkbox(
                                             &mut layer.alert_preview_always,
-                                            "Keep preview visible while LIVE",
+                                            "Keep preview visible (for positioning)",
                                         )
                                         .changed()
                                     {
