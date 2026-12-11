@@ -3644,8 +3644,6 @@ impl StudioLiteApp {
                 gear_btn_rect.max.y + 6.0,
             );
             let mut close_pop = false;
-            let mut pick_sound_kind: Option<LiveFeedKind> = None;
-            let mut test_sound_kind: Option<LiveFeedKind> = None;
             let has_items = !self.live_feed.items.is_empty();
             let area_resp = egui::Area::new(Id::new("live_feed_settings_popover"))
                 .order(egui::Order::Foreground)
@@ -3803,90 +3801,6 @@ impl StudioLiteApp {
                                 .changed();
 
                             ui.separator();
-                            settings_changed |= ui
-                                .checkbox(
-                                    &mut self.profile.live_feed_settings.sound_enabled,
-                                    RichText::new("Alert Sounds (Follow / Gift / Share)")
-                                        .size(11.0)
-                                        .strong(),
-                                )
-                                .changed();
-                            if self.profile.live_feed_settings.sound_enabled {
-                                for (kind, label) in [
-                                    (LiveFeedKind::Follow, "Follow"),
-                                    (LiveFeedKind::Gift, "Gift"),
-                                    (LiveFeedKind::Share, "Share"),
-                                ] {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let enabled_ref = match kind {
-                                            LiveFeedKind::Follow => {
-                                                &mut self.profile.live_feed_settings.sound_follow
-                                            }
-                                            LiveFeedKind::Gift => {
-                                                &mut self.profile.live_feed_settings.sound_gift
-                                            }
-                                            _ => &mut self.profile.live_feed_settings.sound_share,
-                                        };
-                                        settings_changed |=
-                                            ui.checkbox(enabled_ref, label).changed();
-                                        let has_custom = !self
-                                            .profile
-                                            .live_feed_settings
-                                            .custom_sound_for(kind)
-                                            .is_empty();
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if has_custom && ui.small_button("Reset").clicked()
-                                                {
-                                                    match kind {
-                                                        LiveFeedKind::Follow => {
-                                                            self.profile
-                                                                .live_feed_settings
-                                                                .custom_sound_follow
-                                                                .clear();
-                                                        }
-                                                        LiveFeedKind::Gift => {
-                                                            self.profile
-                                                                .live_feed_settings
-                                                                .custom_sound_gift
-                                                                .clear();
-                                                        }
-                                                        _ => {
-                                                            self.profile
-                                                                .live_feed_settings
-                                                                .custom_sound_share
-                                                                .clear();
-                                                        }
-                                                    }
-                                                    settings_changed = true;
-                                                }
-                                                if ui
-                                                    .small_button(if has_custom {
-                                                        "Custom"
-                                                    } else {
-                                                        "Import"
-                                                    })
-                                                    .on_hover_text("Import custom .wav/.mp3 sound")
-                                                    .clicked()
-                                                {
-                                                    pick_sound_kind = Some(kind);
-                                                }
-                                                if ui
-                                                    .small_button("Test")
-                                                    .on_hover_text("Preview alert sound")
-                                                    .clicked()
-                                                {
-                                                    test_sound_kind = Some(kind);
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                            }
-
-                            ui.separator();
                             let clear_btn = egui::Button::new(
                                 RichText::new("Clear Feed").size(11.0).color(if has_items {
                                     Color32::from_rgb(254, 202, 202)
@@ -3919,13 +3833,6 @@ impl StudioLiteApp {
                 && !gear_btn_rect.contains(pos)
             {
                 close_pop = true;
-            }
-            if let Some(kind) = test_sound_kind {
-                play_live_alert_sound(kind, &self.project_root, &self.profile.live_feed_settings);
-                self.trigger_test_alert(kind);
-            }
-            if let Some(kind) = pick_sound_kind {
-                self.spawn_native_sound_picker(kind);
             }
             if close_pop {
                 self.live_feed_settings_open = false;

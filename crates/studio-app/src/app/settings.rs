@@ -896,6 +896,16 @@ impl StudioLiteApp {
         let mut browse_slideshow_for_layer = None;
         let mut refresh_browser_for_layer: Option<String> = None;
         let mut test_alert_kind_props: Option<LiveFeedKind> = None;
+        let mut pick_alert_sound_props: Option<LiveFeedKind> = None;
+        let mut pick_alert_bg_img_props = false;
+        let mut clear_alert_bg_img_props = false;
+        let mut alert_feed_modified = false;
+        let mut alert_feed_settings = self.profile.live_feed_settings.clone();
+        let is_alert_layer = self
+            .active_scene()
+            .layers
+            .iter()
+            .any(|l| l.id == edit_id && l.kind == LayerKind::AlertBox);
 
         let catalog_snapshot = self.catalog.clone();
         let all_scenes_snap: Vec<(String, String)> = self
@@ -915,9 +925,17 @@ impl StudioLiteApp {
         show_studio_modal(
             ctx,
             "obs_edit_source_modal",
-            "Source Properties",
-            Some(ObsIcon::Gear),
-            440.0,
+            if is_alert_layer {
+                "Alert Box Properties"
+            } else {
+                "Source Properties"
+            },
+            Some(if is_alert_layer {
+                ObsIcon::AlertBox
+            } else {
+                ObsIcon::Gear
+            }),
+            if is_alert_layer { 510.0 } else { 440.0 },
             &mut open,
             |ui, inner_w| {
                 let Some(layer) = self
@@ -1189,67 +1207,276 @@ impl StudioLiteApp {
                         }
                     }
                     LayerKind::AlertBox => {
-                        ui.label(
-                            RichText::new("Events to Display")
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .checkbox(&mut layer.alert_show_follow, "Follow")
-                                .changed()
-                            {
-                                trigger_regen_asset = true;
-                            }
-                            if ui.checkbox(&mut layer.alert_show_gift, "Gift").changed() {
-                                trigger_regen_asset = true;
-                            }
-                            if ui.checkbox(&mut layer.alert_show_share, "Share").changed() {
-                                trigger_regen_asset = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Duration");
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut layer.alert_duration_sec)
-                                        .range(2.0..=15.0)
-                                        .speed(0.5)
-                                        .suffix(" s"),
-                                )
-                                .changed()
-                            {
-                                trigger_regen_asset = true;
-                            }
-                        });
-                        if ui
-                            .checkbox(&mut layer.alert_light_card, "Light card style")
-                            .changed()
-                        {
-                            trigger_regen_asset = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut layer.alert_preview_always,
-                                "Keep preview card visible while LIVE",
-                            )
-                            .changed()
-                        {
-                            trigger_regen_asset = true;
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Test Follow").clicked() {
-                                test_alert_kind_props = Some(LiveFeedKind::Follow);
-                            }
-                            if ui.button("Test Gift").clicked() {
-                                test_alert_kind_props = Some(LiveFeedKind::Gift);
-                            }
-                            if ui.button("Test Share").clicked() {
-                                test_alert_kind_props = Some(LiveFeedKind::Share);
-                            }
-                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("alert_box_props_scroll")
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.label(
+                                    RichText::new("Events & Display")
+                                        .strong()
+                                        .size(12.0),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut layer.alert_show_follow, "Follow")
+                                        .changed()
+                                    {
+                                        trigger_regen_asset = true;
+                                    }
+                                    if ui.checkbox(&mut layer.alert_show_gift, "Gift").changed() {
+                                        trigger_regen_asset = true;
+                                    }
+                                    if ui.checkbox(&mut layer.alert_show_share, "Share").changed() {
+                                        trigger_regen_asset = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label("Duration");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut layer.alert_duration_sec)
+                                                .range(2.0..=15.0)
+                                                .speed(0.5)
+                                                .suffix(" s"),
+                                        )
+                                        .changed()
+                                    {
+                                        trigger_regen_asset = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut layer.alert_light_card, "Light card")
+                                        .changed()
+                                    {
+                                        trigger_regen_asset = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut layer.alert_preview_always,
+                                            "Keep preview visible while LIVE",
+                                        )
+                                        .changed()
+                                    {
+                                        trigger_regen_asset = true;
+                                    }
+                                });
+
+                                ui.separator();
+                                if ui
+                                    .checkbox(
+                                        &mut alert_feed_settings.sound_enabled,
+                                        RichText::new("Alert Audio (Follow / Gift / Share)")
+                                            .strong()
+                                            .size(12.0),
+                                    )
+                                    .changed()
+                                {
+                                    alert_feed_modified = true;
+                                }
+                                for (kind, title, default_desc) in [
+                                    (LiveFeedKind::Follow, "Follow", "TikTok OG (ding.wav)"),
+                                    (LiveFeedKind::Gift, "Gift", "TikTok OG (coins.wav)"),
+                                    (LiveFeedKind::Share, "Share", "Studio Share Chime"),
+                                ] {
+                                    egui::Frame::new()
+                                        .fill(BG_STAGE)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let en_ref = match kind {
+                                                    LiveFeedKind::Follow => {
+                                                        &mut alert_feed_settings.sound_follow
+                                                    }
+                                                    LiveFeedKind::Gift => {
+                                                        &mut alert_feed_settings.sound_gift
+                                                    }
+                                                    _ => &mut alert_feed_settings.sound_share,
+                                                };
+                                                if ui
+                                                    .checkbox(en_ref, RichText::new(title).strong())
+                                                    .changed()
+                                                {
+                                                    alert_feed_modified = true;
+                                                }
+                                                let cur_custom = alert_feed_settings
+                                                    .custom_sound_for(kind)
+                                                    .to_string();
+                                                let file_lbl = if cur_custom.is_empty() {
+                                                    default_desc.to_string()
+                                                } else {
+                                                    Path::new(&cur_custom)
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or(cur_custom.as_str())
+                                                        .to_string()
+                                                };
+                                                ui.label(
+                                                    RichText::new(file_lbl)
+                                                        .color(TEXT_MUTED)
+                                                        .size(10.5),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if !cur_custom.is_empty()
+                                                            && ui.small_button("Reset").clicked()
+                                                        {
+                                                            match kind {
+                                                                LiveFeedKind::Follow => {
+                                                                    alert_feed_settings
+                                                                        .custom_sound_follow
+                                                                        .clear();
+                                                                }
+                                                                LiveFeedKind::Gift => {
+                                                                    alert_feed_settings
+                                                                        .custom_sound_gift
+                                                                        .clear();
+                                                                }
+                                                                _ => {
+                                                                    alert_feed_settings
+                                                                        .custom_sound_share
+                                                                        .clear();
+                                                                }
+                                                            }
+                                                            alert_feed_modified = true;
+                                                        }
+                                                        if ui.small_button("Import...").clicked() {
+                                                            pick_alert_sound_props = Some(kind);
+                                                        }
+                                                        if ui.small_button("Test").clicked() {
+                                                            test_alert_kind_props = Some(kind);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Alert Background (Image or Color)")
+                                        .strong()
+                                        .size(12.0),
+                                );
+                                ui.horizontal(|ui| {
+                                    let cur_bg = alert_feed_settings
+                                        .alert_bg_image_path
+                                        .trim()
+                                        .to_string();
+                                    let bg_lbl = if cur_bg.is_empty() {
+                                        "Image: None (use theme)".to_string()
+                                    } else {
+                                        let base = Path::new(&cur_bg)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(cur_bg.as_str());
+                                        format!("Image: {base}")
+                                    };
+                                    ui.label(
+                                        RichText::new(bg_lbl).color(TEXT_SECONDARY).size(11.0),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !cur_bg.is_empty()
+                                            && ui.small_button("Clear").clicked()
+                                        {
+                                            alert_feed_settings.alert_bg_image_path.clear();
+                                            clear_alert_bg_img_props = true;
+                                            alert_feed_modified = true;
+                                            trigger_regen_asset = true;
+                                        }
+                                        if ui.small_button("Import Image...").clicked() {
+                                            pick_alert_bg_img_props = true;
+                                        }
+                                    });
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(
+                                            &mut alert_feed_settings.alert_use_custom_bg_color,
+                                            "Custom background / tint color",
+                                        )
+                                        .changed()
+                                    {
+                                        alert_feed_modified = true;
+                                        trigger_regen_asset = true;
+                                    }
+                                    if alert_feed_settings.alert_use_custom_bg_color
+                                        && ui
+                                            .color_edit_button_srgba_unmultiplied(
+                                                &mut alert_feed_settings.alert_bg_rgba,
+                                            )
+                                            .changed()
+                                    {
+                                        alert_feed_modified = true;
+                                        trigger_regen_asset = true;
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Custom Code (Fast Native CSS)")
+                                            .strong()
+                                            .size(12.0),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !alert_feed_settings
+                                            .alert_custom_css
+                                            .trim()
+                                            .is_empty()
+                                            && ui.small_button("Reset Default").clicked()
+                                        {
+                                            alert_feed_settings.alert_custom_css.clear();
+                                            alert_feed_modified = true;
+                                            trigger_regen_asset = true;
+                                        }
+                                    });
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Presets:").color(TEXT_MUTED).size(10.5),
+                                    );
+                                    for preset in FeedCssPreset::ALL {
+                                        if ui.small_button(preset.label()).clicked() {
+                                            alert_feed_settings.alert_custom_css =
+                                                preset.css_source().to_string();
+                                            alert_feed_modified = true;
+                                            trigger_regen_asset = true;
+                                        }
+                                    }
+                                });
+                                if ui
+                                    .add(
+                                        egui::TextEdit::multiline(
+                                            &mut alert_feed_settings.alert_custom_css,
+                                        )
+                                        .code_editor()
+                                        .desired_rows(4)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(
+                                            ":root {\n  --card-bg: rgba(18, 22, 30, 0.92);\n  --card-radius: 8px;\n  --follow-color: #00f2ea;\n  --gift-color: #facc15;\n  --share-color: #38bdf8;\n}",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    alert_feed_modified = true;
+                                    trigger_regen_asset = true;
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui.button("Test Follow").clicked() {
+                                        test_alert_kind_props = Some(LiveFeedKind::Follow);
+                                    }
+                                    if ui.button("Test Gift").clicked() {
+                                        test_alert_kind_props = Some(LiveFeedKind::Gift);
+                                    }
+                                    if ui.button("Test Share").clicked() {
+                                        test_alert_kind_props = Some(LiveFeedKind::Share);
+                                    }
+                                });
+                            });
                     }
                     LayerKind::MobileCast => {
                         let mut cur_proto = layer
@@ -1681,6 +1908,20 @@ impl StudioLiteApp {
                     let _ = tx.send(WorkerMsg::Error(format!("Browser refresh failed: {err}")));
                 }
             });
+        }
+        if clear_alert_bg_img_props {
+            self.alert_bg_cached_image = None;
+        }
+        if alert_feed_modified {
+            self.profile.live_feed_settings = alert_feed_settings;
+            self.alert_last_rendered_key.clear();
+            self.save_profile();
+        }
+        if let Some(kind) = pick_alert_sound_props {
+            self.spawn_native_sound_picker(kind);
+        }
+        if pick_alert_bg_img_props {
+            self.spawn_native_alert_bg_picker();
         }
         if let Some(kind) = test_alert_kind_props {
             self.trigger_test_alert(kind);

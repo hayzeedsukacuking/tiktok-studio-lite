@@ -940,6 +940,13 @@ impl StudioLiteApp {
                         &self.profile.live_feed_settings,
                     );
                 }
+                WorkerMsg::AlertBgImagePicked(path) => {
+                    self.profile.live_feed_settings.alert_bg_image_path = path;
+                    self.alert_bg_cached_image = None;
+                    self.alert_last_rendered_key.clear();
+                    self.save_profile();
+                    self.trigger_test_alert(LiveFeedKind::Follow);
+                }
                 WorkerMsg::RecordingStarted {
                     stream_id,
                     output_path,
@@ -1297,7 +1304,20 @@ impl StudioLiteApp {
                     let host_uid = self.uid.clone();
                     let prev_len = self.live_feed.items.len();
                     let added = self.live_feed.ingest_im_events(&data, &host_uid);
-                    if added > 0 {
+                    // Visual & audio alerts only fire when at least one visible Alert Box source
+                    // exists in the active scene with that event kind enabled.
+                    let mut allow_follow = false;
+                    let mut allow_gift = false;
+                    let mut allow_share = false;
+                    for l in &self.active_scene().layers {
+                        if l.visible && l.kind == LayerKind::AlertBox {
+                            allow_follow |= l.alert_show_follow;
+                            allow_gift |= l.alert_show_gift;
+                            allow_share |= l.alert_show_share;
+                        }
+                    }
+                    let any_alert_source = allow_follow || allow_gift || allow_share;
+                    if added > 0 && any_alert_source {
                         let start_idx = self
                             .live_feed
                             .items
@@ -1309,11 +1329,11 @@ impl StudioLiteApp {
                             .items
                             .iter()
                             .skip(start_idx)
-                            .filter(|it| {
-                                matches!(
-                                    it.kind,
-                                    LiveFeedKind::Follow | LiveFeedKind::Gift | LiveFeedKind::Share
-                                )
+                            .filter(|it| match it.kind {
+                                LiveFeedKind::Follow => allow_follow,
+                                LiveFeedKind::Gift => allow_gift,
+                                LiveFeedKind::Share => allow_share,
+                                _ => false,
                             })
                             .cloned()
                             .collect();
@@ -1322,8 +1342,15 @@ impl StudioLiteApp {
                         }
                     }
                     if added > 0
+                        && any_alert_source
                         && let Some(alert_kind) =
                             detect_alert_sound_kind(&data, &self.profile.live_feed_settings)
+                        && match alert_kind {
+                            LiveFeedKind::Follow => allow_follow,
+                            LiveFeedKind::Gift => allow_gift,
+                            LiveFeedKind::Share => allow_share,
+                            _ => false,
+                        }
                     {
                         let can_play = self
                             .last_alert_sound_at

@@ -147,6 +147,7 @@ pub(super) enum WorkerMsg {
         kind: LiveFeedKind,
         path: String,
     },
+    AlertBgImagePicked(String),
     RecordingStarted {
         stream_id: String,
         output_path: String,
@@ -939,6 +940,7 @@ pub struct StudioLiteApp {
     pub(super) active_alert: Option<(LiveFeedItem, Instant)>,
     pub(super) alert_render_slot: u8,
     pub(super) alert_last_rendered_key: HashMap<String, String>,
+    pub(super) alert_bg_cached_image: Option<(String, image::RgbaImage)>,
     // Standalone Engine Status & Direct TikTok CDN Updater
     pub(super) engine_version: Option<String>,
     pub(super) engine_standalone: bool,
@@ -1217,6 +1219,7 @@ impl StudioLiteApp {
             active_alert: None,
             alert_render_slot: 0,
             alert_last_rendered_key: HashMap::new(),
+            alert_bg_cached_image: None,
             engine_version: staged_runtime_version(&project_root),
             engine_standalone: is_standalone_runtime_ready(&project_root),
             engine_bootstrap_open: false,
@@ -1801,6 +1804,35 @@ impl StudioLiteApp {
         let gen_dir = self.generated_assets_dir();
         let image_cache = Arc::clone(&self.local_image_cache);
         let is_live = self.is_live;
+        let bg_path = self
+            .profile
+            .live_feed_settings
+            .alert_bg_image_path
+            .trim()
+            .to_string();
+        if !bg_path.is_empty()
+            && self
+                .alert_bg_cached_image
+                .as_ref()
+                .is_none_or(|(p, _)| p != &bg_path)
+        {
+            self.alert_bg_cached_image = std::fs::read(&bg_path)
+                .ok()
+                .and_then(|b| image::load_from_memory(&b).ok())
+                .map(|img| (bg_path.clone(), img.to_rgba8()));
+        } else if bg_path.is_empty() {
+            self.alert_bg_cached_image = None;
+        }
+        let bg_img_clone = self
+            .alert_bg_cached_image
+            .as_ref()
+            .map(|(_, im)| im.clone());
+        let alert_css = self.profile.live_feed_settings.alert_custom_css.clone();
+        let bg_override_rgba = self
+            .profile
+            .live_feed_settings
+            .alert_use_custom_bg_color
+            .then_some(self.profile.live_feed_settings.alert_bg_rgba);
         let Some(layer) = self
             .active_scene_mut()
             .layers
@@ -1879,6 +1911,7 @@ impl StudioLiteApp {
                         )
                     };
                     let sample = Self::sample_alert_item(sample_kind);
+                    let compiled_theme = compile_feed_theme_css(&alert_css, layer.alert_light_card);
                     render_alert_box_png(
                         &path,
                         &AlertCardSpec {
@@ -1889,6 +1922,9 @@ impl StudioLiteApp {
                             diamonds: sample.diamonds,
                             light_card: layer.alert_light_card,
                             avatar: None,
+                            theme: Some(&compiled_theme),
+                            bg_override_rgba,
+                            bg_image: bg_img_clone.as_ref(),
                         },
                     )
                 } else {
@@ -2022,6 +2058,33 @@ impl StudioLiteApp {
             self.active_alert = Some((next, Instant::now()));
         }
 
+        let bg_path = self
+            .profile
+            .live_feed_settings
+            .alert_bg_image_path
+            .trim()
+            .to_string();
+        if !bg_path.is_empty()
+            && self
+                .alert_bg_cached_image
+                .as_ref()
+                .is_none_or(|(p, _)| p != &bg_path)
+        {
+            self.alert_bg_cached_image = std::fs::read(&bg_path)
+                .ok()
+                .and_then(|b| image::load_from_memory(&b).ok())
+                .map(|img| (bg_path.clone(), img.to_rgba8()));
+        } else if bg_path.is_empty() {
+            self.alert_bg_cached_image = None;
+        }
+        let alert_css = self.profile.live_feed_settings.alert_custom_css.clone();
+        let bg_override_rgba = self
+            .profile
+            .live_feed_settings
+            .alert_use_custom_bg_color
+            .then_some(self.profile.live_feed_settings.alert_bg_rgba);
+        let style_sig = format!("{alert_css}|{bg_path}|{bg_override_rgba:?}");
+
         let gen_dir = self.generated_assets_dir();
         let active_item = self.active_alert.as_ref().map(|(it, _)| it.clone());
         let layer_metas: Vec<(String, bool, bool, bool, bool, bool)> = self
@@ -2075,7 +2138,7 @@ impl StudioLiteApp {
                 .unwrap_or(false);
             let render_key = match display_item {
                 Some(it) => format!(
-                    "show:{}:{:?}:{}:{}:{}:{}:{}",
+                    "show:{}:{:?}:{}:{}:{}:{}:{}:{style_sig}",
                     it.id, it.kind, it.count, it.diamonds, light_card, has_avatar, self.is_live
                 ),
                 None => format!("empty:{light_card}:{}", self.is_live),
@@ -2114,6 +2177,7 @@ impl StudioLiteApp {
                     } else {
                         self.avatar_raw_images.get(&it.avatar_url)
                     };
+                    let compiled_theme = compile_feed_theme_css(&alert_css, light_card);
                     render_alert_box_png(
                         &out_path,
                         &AlertCardSpec {
@@ -2124,6 +2188,9 @@ impl StudioLiteApp {
                             diamonds: it.diamonds,
                             light_card,
                             avatar: av_img,
+                            theme: Some(&compiled_theme),
+                            bg_override_rgba,
+                            bg_image: self.alert_bg_cached_image.as_ref().map(|(_, im)| im),
                         },
                     )
                     .is_ok()
@@ -2914,6 +2981,24 @@ impl StudioLiteApp {
                 let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !picked.is_empty() {
                     let _ = tx.send(WorkerMsg::AlertSoundPicked { kind, path: picked });
+                }
+            }
+        });
+    }
+
+    pub(super) fn spawn_native_alert_bg_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::AlertBgImagePicked(picked));
                 }
             }
         });

@@ -17,6 +17,9 @@ pub struct AlertCardSpec<'a> {
     pub diamonds: u64,
     pub light_card: bool,
     pub avatar: Option<&'a RgbaImage>,
+    pub theme: Option<&'a crate::obs_model::CompiledFeedTheme>,
+    pub bg_override_rgba: Option<[u8; 4]>,
+    pub bg_image: Option<&'a RgbaImage>,
 }
 
 pub const ALERT_BOX_DEFAULT_W: u32 = 760;
@@ -214,6 +217,96 @@ fn stroke_rect_inside(
     fill_rect(img, x + w - t, y + t, t, (h - 2 * t).max(0), rgba);
 }
 
+fn rounded_box_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let hx = (w * 0.5 - r).max(0.0);
+    let hy = (h * 0.5 - r).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_body(
+    img: &mut RgbaImage,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    border_px: f32,
+    fill_rgba: [u8; 4],
+    border_rgba: [u8; 4],
+    bg_image: Option<&RgbaImage>,
+) {
+    let r = radius.clamp(0.0, (h as f32 * 0.5) - 1.0);
+    let resized_bg = bg_image.map(|src| {
+        // Cover-crop background image so any aspect ratio fills the alert card cleanly without distortion
+        let sw = src.width().max(1) as f32;
+        let sh = src.height().max(1) as f32;
+        let target_aspect = (w as f32) / (h.max(1) as f32);
+        let src_aspect = sw / sh;
+        let (cx, cy, cw, ch) = if src_aspect > target_aspect {
+            let new_w = (sh * target_aspect).round().clamp(1.0, sw) as u32;
+            (((src.width() - new_w) / 2), 0, new_w, src.height())
+        } else {
+            let new_h = (sw / target_aspect).round().clamp(1.0, sh) as u32;
+            (0, ((src.height() - new_h) / 2), src.width(), new_h)
+        };
+        let cropped = image::imageops::crop_imm(src, cx, cy, cw.max(1), ch.max(1)).to_image();
+        image::imageops::resize(
+            &cropped,
+            w.max(1) as u32,
+            h.max(1) as u32,
+            image::imageops::FilterType::CatmullRom,
+        )
+    });
+
+    for py in y..(y + h) {
+        for px in x..(x + w) {
+            let d = rounded_box_sdf(
+                px as f32 + 0.5,
+                py as f32 + 0.5,
+                x as f32,
+                y as f32,
+                w as f32,
+                h as f32,
+                r,
+            );
+            let outer_cov = (0.5 - d).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+            if let Some(bg) = &resized_bg {
+                let mut bp = bg.get_pixel((px - x) as u32, (py - y) as u32).0;
+                bp[3] = ((bp[3] as f32) * outer_cov).round() as u8;
+                blend_rgba(img, px, py, bp);
+                // If user also set a translucent tint color, blend subtle tint on top for text legibility
+                if fill_rgba[3] > 0 && fill_rgba[3] < 240 {
+                    let mut tint = fill_rgba;
+                    tint[3] = ((tint[3] as f32) * outer_cov).round() as u8;
+                    blend_rgba(img, px, py, tint);
+                }
+            } else {
+                let mut fc = fill_rgba;
+                fc[3] = ((fc[3] as f32) * outer_cov).round() as u8;
+                blend_rgba(img, px, py, fc);
+            }
+
+            if border_px > 0.05 && border_rgba[3] > 0 {
+                let inner_d = d + border_px;
+                let border_cov = outer_cov * (0.5 + inner_d).clamp(0.0, 1.0);
+                if border_cov > 0.0 {
+                    let mut bc = border_rgba;
+                    bc[3] = ((bc[3] as f32) * border_cov).round() as u8;
+                    blend_rgba(img, px, py, bc);
+                }
+            }
+        }
+    }
+}
+
 fn fill_triangle(
     img: &mut RgbaImage,
     p0: (f32, f32),
@@ -320,25 +413,31 @@ pub fn render_alert_box_png(
     let w = ALERT_BOX_DEFAULT_W;
     let h = ALERT_BOX_DEFAULT_H;
     let mut img = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
-    let pal = alert_palette(spec.kind);
+    let default_theme = crate::obs_model::CompiledFeedTheme::default_for(spec.light_card);
+    let theme = spec.theme.unwrap_or(&default_theme);
+    let ev_cols = match spec.kind {
+        AlertKind::Follow => theme.follow,
+        AlertKind::Gift => theme.gift,
+        AlertKind::Share => theme.share,
+    };
+    let pal = AlertPalette {
+        ribbon_top: ev_cols.ribbon_top,
+        ribbon_bot: ev_cols.ribbon_bot,
+        ribbon_tail: ev_cols.ribbon_tail,
+        frame_outer: ev_cols.frame_outer,
+        frame_corner_dark: ev_cols.frame_corner_dark,
+        avatar_bg: ev_cols.avatar_bg,
+        avatar_fg: ev_cols.avatar_fg,
+    };
+    let _ = alert_palette;
 
-    let body_bg = if spec.light_card {
-        [244, 246, 249, 250]
-    } else {
-        [20, 24, 33, 244]
-    };
-    let body_fg = if spec.light_card {
-        [30, 36, 44, 255]
-    } else {
-        [238, 242, 248, 255]
-    };
-    let inner_gold = if spec.light_card {
-        [186, 158, 108, 255]
-    } else {
-        [148, 124, 82, 255]
-    };
+    let body_bg = spec.bg_override_rgba.unwrap_or(theme.card_bg);
+    let body_fg = theme.card_text;
+    let inner_gold_opt = theme.inner_border;
+    let radius_2x = (theme.corner_radius as f32) * 2.0;
+    let border_2x = (theme.border_width * 2.0).clamp(0.0, 14.0);
 
-    // 1. Left tactical avatar frame (64x64) with 4 clean L-shaped corner brackets + gold bezel
+    // 1. Left tactical avatar frame (64x64) with optional 4 L-shaped corner brackets + gold bezel
     let av_x = 18_i32;
     let av_y = 32_i32;
     let av_sz = 64_i32;
@@ -354,18 +453,20 @@ pub fn render_alert_box_png(
         pal.frame_outer[2],
         255,
     ];
-    // Top-left
-    fill_rect(&mut img, bx0, by0, arm, bt, frame_col);
-    fill_rect(&mut img, bx0, by0, bt, arm, frame_col);
-    // Top-right
-    fill_rect(&mut img, bx1 - arm, by0, arm, bt, frame_col);
-    fill_rect(&mut img, bx1 - bt, by0, bt, arm, frame_col);
-    // Bottom-left
-    fill_rect(&mut img, bx0, by1 - bt, arm, bt, frame_col);
-    fill_rect(&mut img, bx0, by1 - arm, bt, arm, frame_col);
-    // Bottom-right
-    fill_rect(&mut img, bx1 - arm, by1 - bt, arm, bt, frame_col);
-    fill_rect(&mut img, bx1 - bt, by1 - arm, bt, arm, frame_col);
+    if theme.avatar_brackets {
+        // Top-left
+        fill_rect(&mut img, bx0, by0, arm, bt, frame_col);
+        fill_rect(&mut img, bx0, by0, bt, arm, frame_col);
+        // Top-right
+        fill_rect(&mut img, bx1 - arm, by0, arm, bt, frame_col);
+        fill_rect(&mut img, bx1 - bt, by0, bt, arm, frame_col);
+        // Bottom-left
+        fill_rect(&mut img, bx0, by1 - bt, arm, bt, frame_col);
+        fill_rect(&mut img, bx0, by1 - arm, bt, arm, frame_col);
+        // Bottom-right
+        fill_rect(&mut img, bx1 - arm, by1 - bt, arm, bt, frame_col);
+        fill_rect(&mut img, bx1 - bt, by1 - arm, bt, arm, frame_col);
+    }
 
     fill_rect(
         &mut img,
@@ -429,54 +530,69 @@ pub fn render_alert_box_png(
         [12, 15, 22, 255],
     );
 
-    // 2. Message body box with thick themed outer frame, bottom corner bars, champagne-gold inner frame
+    // 2. Message body box (supports custom background image, rounded corners, custom border & inner frame)
     let body_x = 104_i32;
     let body_y = 26_i32;
     let body_w = (w as i32) - body_x - 10;
     let body_h = (h as i32) - body_y - 10;
-    fill_rect(&mut img, body_x, body_y, body_w, body_h, body_bg);
-    stroke_rect_inside(&mut img, body_x, body_y, body_w, body_h, 6, frame_col);
+    draw_rounded_body(
+        &mut img,
+        body_x,
+        body_y,
+        body_w,
+        body_h,
+        radius_2x,
+        border_2x,
+        body_bg,
+        frame_col,
+        spec.bg_image,
+    );
 
-    let corner_bar_w = ((body_w as f32) * 0.14).clamp(36.0, 64.0) as i32;
-    let dark_col = [
-        pal.frame_corner_dark[0],
-        pal.frame_corner_dark[1],
-        pal.frame_corner_dark[2],
-        255,
-    ];
-    fill_rect(
-        &mut img,
-        body_x + 6,
-        body_y + body_h - 10,
-        corner_bar_w,
-        5,
-        dark_col,
-    );
-    fill_rect(
-        &mut img,
-        body_x + body_w - 6 - corner_bar_w,
-        body_y + body_h - 10,
-        corner_bar_w,
-        5,
-        dark_col,
-    );
-    stroke_rect_inside(
-        &mut img,
-        body_x + 11,
-        body_y + 11,
-        body_w - 22,
-        body_h - 22,
-        2,
-        inner_gold,
-    );
+    if theme.corner_bars && radius_2x < 2.0 {
+        let corner_bar_w = ((body_w as f32) * 0.14).clamp(36.0, 64.0) as i32;
+        let dark_col = [
+            pal.frame_corner_dark[0],
+            pal.frame_corner_dark[1],
+            pal.frame_corner_dark[2],
+            255,
+        ];
+        fill_rect(
+            &mut img,
+            body_x + 6,
+            body_y + body_h - 10,
+            corner_bar_w,
+            5,
+            dark_col,
+        );
+        fill_rect(
+            &mut img,
+            body_x + body_w - 6 - corner_bar_w,
+            body_y + body_h - 10,
+            corner_bar_w,
+            5,
+            dark_col,
+        );
+    }
+    if let Some(inner_gold) = inner_gold_opt {
+        stroke_rect_inside(
+            &mut img,
+            body_x + 11,
+            body_y + 11,
+            body_w - 22,
+            body_h - 22,
+            2,
+            inner_gold,
+        );
+    }
 
     // 3. Body message text
+    let body_font_px = (theme.font_size * 2.1).round().clamp(18.0, 36.0) as i32;
     #[cfg(target_os = "windows")]
     win32_text::draw_text_onto(
         &mut img,
         spec.body_text,
         "Segoe UI",
-        24,
+        body_font_px,
         false,
         body_fg,
         body_x + 28,
@@ -1189,6 +1305,9 @@ mod tests {
                 diamonds: 0,
                 light_card: false,
                 avatar: None,
+                theme: None,
+                bg_override_rgba: None,
+                bg_image: None,
             },
         )
         .expect("render alert follow");
@@ -1203,6 +1322,30 @@ mod tests {
             decoded_alert.pixels().filter(|p| p.0[3] > 200).count() > 5000,
             "expected visible tactical alert card"
         );
+
+        let neon_theme = crate::obs_model::compile_feed_theme_css(
+            "--card-radius: 10px; --follow-color: #00f2ea; --avatar-brackets: false;",
+            false,
+        );
+        let custom_bg = RgbaImage::from_pixel(160, 80, Rgba([40, 12, 88, 255]));
+        let custom_alert_path = tmp.join("alert_custom.png");
+        render_alert_box_png(
+            &custom_alert_path,
+            &AlertCardSpec {
+                kind: AlertKind::Follow,
+                username: "NeonUser",
+                body_text: "New follower!",
+                count: 1,
+                diamonds: 0,
+                light_card: false,
+                avatar: None,
+                theme: Some(&neon_theme),
+                bg_override_rgba: Some([10, 12, 18, 110]),
+                bg_image: Some(&custom_bg),
+            },
+        )
+        .expect("render custom alert");
+        assert!(custom_alert_path.is_file());
 
         let empty_path = tmp.join("alert_empty.png");
         render_transparent_alert_png(&empty_path).expect("render empty alert");

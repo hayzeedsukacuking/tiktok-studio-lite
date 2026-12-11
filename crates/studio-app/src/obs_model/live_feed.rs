@@ -96,10 +96,22 @@ pub struct LiveFeedSettings {
     pub popout_opacity_pct: u8,
     #[serde(default)]
     pub popout_clear_bg: bool,
+    #[serde(default)]
+    pub alert_custom_css: String,
+    #[serde(default)]
+    pub alert_bg_image_path: String,
+    #[serde(default)]
+    pub alert_use_custom_bg_color: bool,
+    #[serde(default = "default_alert_bg_rgba")]
+    pub alert_bg_rgba: [u8; 4],
 }
 
 fn default_popout_opacity_pct() -> u8 {
     75
+}
+
+fn default_alert_bg_rgba() -> [u8; 4] {
+    [20, 24, 33, 244]
 }
 
 impl Default for LiveFeedSettings {
@@ -123,6 +135,10 @@ impl Default for LiveFeedSettings {
             popout_transparent: false,
             popout_opacity_pct: default_popout_opacity_pct(),
             popout_clear_bg: false,
+            alert_custom_css: String::new(),
+            alert_bg_image_path: String::new(),
+            alert_use_custom_bg_color: false,
+            alert_bg_rgba: default_alert_bg_rgba(),
         }
     }
 }
@@ -697,4 +713,503 @@ pub fn format_compact_count(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedCssPreset {
+    TacticalDefault,
+    MinimalClean,
+    TikTokNeon,
+    GlassOverlay,
+}
+
+impl FeedCssPreset {
+    pub const ALL: [Self; 4] = [
+        Self::TacticalDefault,
+        Self::MinimalClean,
+        Self::TikTokNeon,
+        Self::GlassOverlay,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TacticalDefault => "Tactical HUD",
+            Self::MinimalClean => "Minimal Clean",
+            Self::TikTokNeon => "TikTok Neon",
+            Self::GlassOverlay => "Glass Overlay",
+        }
+    }
+
+    pub fn css_source(self) -> &'static str {
+        match self {
+            Self::TacticalDefault => "",
+            Self::MinimalClean => {
+                ":root {\n  --card-bg: rgba(18, 22, 30, 0.96);\n  --card-text: #f1f5f9;\n  --card-radius: 8px;\n  --border-width: 1.5px;\n  --inner-border: none;\n  --avatar-brackets: false;\n  --follow-color: #22c55e;\n  --gift-color: #f59e0b;\n  --share-color: #38bdf8;\n  --like-color: #fb7185;\n  --join-color: #64748b;\n  --chat-color: #334155;\n}"
+            }
+            Self::TikTokNeon => {
+                ":root {\n  --card-bg: #0b0e16;\n  --card-text: #f8fafc;\n  --card-radius: 6px;\n  --border-width: 2.2px;\n  --inner-border: none;\n  --avatar-brackets: true;\n  --follow-color: #00f2ea;\n  --gift-color: #facc15;\n  --share-color: #38bdf8;\n  --like-color: #fe2c55;\n  --join-color: #2563eb;\n  --chat-color: #3b4254;\n}"
+            }
+            Self::GlassOverlay => {
+                ":root {\n  --card-bg: rgba(14, 18, 26, 0.62);\n  --card-text: #f8fafc;\n  --card-radius: 10px;\n  --border-width: 1.4px;\n  --inner-border: none;\n  --avatar-brackets: false;\n  --follow-color: #34d399;\n  --gift-color: #fbbf24;\n  --share-color: #38bdf8;\n}"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedEventColors {
+    pub ribbon_top: [u8; 3],
+    pub ribbon_bot: [u8; 3],
+    pub ribbon_tail: [u8; 3],
+    pub frame_outer: [u8; 3],
+    pub frame_corner_dark: [u8; 3],
+    pub avatar_bg: [u8; 3],
+    pub avatar_fg: [u8; 3],
+}
+
+impl FeedEventColors {
+    pub fn from_accent(rgb: [u8; 3]) -> Self {
+        let scale = |c: u8, f: f32| -> u8 { ((c as f32) * f).round().clamp(0.0, 255.0) as u8 };
+        let tint = |c: u8, f: f32| -> u8 {
+            ((c as f32) + (255.0 - c as f32) * f)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Self {
+            ribbon_top: [tint(rgb[0], 0.14), tint(rgb[1], 0.14), tint(rgb[2], 0.14)],
+            ribbon_bot: [
+                scale(rgb[0], 0.66),
+                scale(rgb[1], 0.66),
+                scale(rgb[2], 0.66),
+            ],
+            ribbon_tail: [
+                scale(rgb[0], 0.46),
+                scale(rgb[1], 0.46),
+                scale(rgb[2], 0.46),
+            ],
+            frame_outer: rgb,
+            frame_corner_dark: [
+                scale(rgb[0], 0.58),
+                scale(rgb[1], 0.58),
+                scale(rgb[2], 0.58),
+            ],
+            avatar_bg: [
+                scale(rgb[0], 0.22).max(14),
+                scale(rgb[1], 0.22).max(16),
+                scale(rgb[2], 0.22).max(22),
+            ],
+            avatar_fg: [tint(rgb[0], 0.72), tint(rgb[1], 0.72), tint(rgb[2], 0.72)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompiledFeedTheme {
+    pub card_bg: [u8; 4],
+    pub card_text: [u8; 4],
+    pub inner_border: Option<[u8; 4]>,
+    pub corner_radius: u8,
+    pub border_width: f32,
+    pub font_size: f32,
+    pub avatar_brackets: bool,
+    pub corner_bars: bool,
+    pub follow: FeedEventColors,
+    pub gift: FeedEventColors,
+    pub share: FeedEventColors,
+    pub like: FeedEventColors,
+    pub join: FeedEventColors,
+    pub subscribe: FeedEventColors,
+    pub host: FeedEventColors,
+    pub chat: FeedEventColors,
+    pub chat_follower: FeedEventColors,
+}
+
+impl CompiledFeedTheme {
+    pub fn default_for(light_cards: bool) -> Self {
+        let (card_bg, card_text, inner_border) = if light_cards {
+            (
+                [244, 246, 249, 255],
+                [30, 36, 44, 255],
+                Some([186, 158, 108, 255]),
+            )
+        } else {
+            (
+                [20, 24, 33, 255],
+                [238, 242, 248, 255],
+                Some([148, 124, 82, 255]),
+            )
+        };
+        Self {
+            card_bg,
+            card_text,
+            inner_border,
+            corner_radius: 0,
+            border_width: 2.8,
+            font_size: 11.5,
+            avatar_brackets: true,
+            corner_bars: true,
+            follow: FeedEventColors {
+                ribbon_top: [146, 212, 34],
+                ribbon_bot: [86, 138, 10],
+                ribbon_tail: [62, 104, 8],
+                frame_outer: [118, 178, 20],
+                frame_corner_dark: [76, 122, 12],
+                avatar_bg: [28, 48, 20],
+                avatar_fg: [224, 252, 168],
+            },
+            gift: FeedEventColors {
+                ribbon_top: [232, 162, 28],
+                ribbon_bot: [168, 98, 10],
+                ribbon_tail: [124, 70, 6],
+                frame_outer: [198, 124, 16],
+                frame_corner_dark: [138, 82, 10],
+                avatar_bg: [54, 34, 14],
+                avatar_fg: [254, 240, 138],
+            },
+            share: FeedEventColors {
+                ribbon_top: [36, 174, 206],
+                ribbon_bot: [18, 114, 142],
+                ribbon_tail: [12, 82, 106],
+                frame_outer: [26, 142, 174],
+                frame_corner_dark: [16, 94, 120],
+                avatar_bg: [16, 42, 56],
+                avatar_fg: [186, 230, 253],
+            },
+            like: FeedEventColors {
+                ribbon_top: [244, 72, 114],
+                ribbon_bot: [180, 24, 66],
+                ribbon_tail: [132, 16, 48],
+                frame_outer: [218, 44, 88],
+                frame_corner_dark: [148, 22, 58],
+                avatar_bg: [56, 20, 34],
+                avatar_fg: [255, 214, 224],
+            },
+            join: FeedEventColors {
+                ribbon_top: [58, 146, 184],
+                ribbon_bot: [30, 88, 122],
+                ribbon_tail: [20, 62, 88],
+                frame_outer: [46, 118, 154],
+                frame_corner_dark: [26, 74, 102],
+                avatar_bg: [18, 38, 52],
+                avatar_fg: [186, 234, 252],
+            },
+            subscribe: FeedEventColors {
+                ribbon_top: [148, 98, 250],
+                ribbon_bot: [94, 44, 198],
+                ribbon_tail: [66, 28, 148],
+                frame_outer: [124, 68, 232],
+                frame_corner_dark: [80, 38, 168],
+                avatar_bg: [38, 22, 68],
+                avatar_fg: [233, 213, 255],
+            },
+            host: FeedEventColors {
+                ribbon_top: [254, 52, 92],
+                ribbon_bot: [184, 22, 58],
+                ribbon_tail: [134, 14, 42],
+                frame_outer: [225, 34, 76],
+                frame_corner_dark: [154, 18, 50],
+                avatar_bg: [58, 18, 32],
+                avatar_fg: [255, 228, 230],
+            },
+            chat: FeedEventColors {
+                ribbon_top: [80, 84, 92],
+                ribbon_bot: [44, 47, 54],
+                ribbon_tail: [30, 33, 38],
+                frame_outer: [64, 67, 74],
+                frame_corner_dark: [44, 46, 52],
+                avatar_bg: [42, 47, 58],
+                avatar_fg: [226, 232, 240],
+            },
+            chat_follower: FeedEventColors {
+                ribbon_top: [138, 198, 30],
+                ribbon_bot: [88, 136, 10],
+                ribbon_tail: [64, 102, 8],
+                frame_outer: [112, 168, 18],
+                frame_corner_dark: [76, 118, 12],
+                avatar_bg: [30, 48, 22],
+                avatar_fg: [217, 249, 157],
+            },
+        }
+    }
+}
+
+fn strip_css_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn parse_css_color_rgba(raw: &str) -> Option<[u8; 4]> {
+    let s = raw.trim().trim_end_matches("!important").trim();
+    if s.eq_ignore_ascii_case("transparent") {
+        return Some([0, 0, 0, 0]);
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let hex = hex.trim();
+        return match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some([r, g, b, 255])
+            }
+            4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+                Some([r, g, b, a])
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some([r, g, b, 255])
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some([r, g, b, a])
+            }
+            _ => None,
+        };
+    }
+    let low = s.to_ascii_lowercase();
+    let inner = low
+        .strip_prefix("rgba(")
+        .or_else(|| low.strip_prefix("rgb("))
+        .and_then(|rest| rest.strip_suffix(')'))?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let parse_chan = |p: &str| -> Option<u8> {
+        if let Some(pct) = p.strip_suffix('%') {
+            let v: f32 = pct.trim().parse().ok()?;
+            Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
+        } else {
+            let v: f32 = p.parse().ok()?;
+            Some(v.round().clamp(0.0, 255.0) as u8)
+        }
+    };
+    let r = parse_chan(parts[0])?;
+    let g = parse_chan(parts[1])?;
+    let b = parse_chan(parts[2])?;
+    let a = if let Some(ap) = parts.get(3) {
+        if let Some(pct) = ap.strip_suffix('%') {
+            let v: f32 = pct.trim().parse().ok()?;
+            (v.clamp(0.0, 100.0) * 2.55).round() as u8
+        } else {
+            let v: f32 = ap.parse().ok()?;
+            if v <= 1.0 {
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                v.round().clamp(0.0, 255.0) as u8
+            }
+        }
+    } else {
+        255
+    };
+    Some([r, g, b, a])
+}
+
+fn parse_css_px(raw: &str) -> Option<f32> {
+    let s = raw
+        .trim()
+        .trim_end_matches("!important")
+        .trim()
+        .trim_end_matches("px")
+        .trim();
+    s.parse::<f32>().ok()
+}
+
+fn parse_css_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "show" | "on" => Some(true),
+        "false" | "0" | "no" | "none" | "hide" | "off" | "hidden" => Some(false),
+        _ => None,
+    }
+}
+
+fn apply_css_decl(theme: &mut CompiledFeedTheme, scope: &str, prop: &str, val: &str) {
+    let key = prop.trim().to_ascii_lowercase();
+    let val = val.trim();
+    if key.is_empty() || val.is_empty() {
+        return;
+    }
+    let set_accent = |dst: &mut FeedEventColors, v: &str| {
+        if let Some(c) = parse_css_color_rgba(v) {
+            *dst = FeedEventColors::from_accent([c[0], c[1], c[2]]);
+        }
+    };
+
+    // Selector-scoped shorthand rules (.follow { border-color: #00f2ea; }, .card { border-radius: 8px; })
+    let sc = scope.trim().to_ascii_lowercase();
+    if sc.contains(".follow")
+        && matches!(
+            key.as_str(),
+            "color" | "border-color" | "background" | "accent-color"
+        )
+    {
+        set_accent(&mut theme.follow, val);
+        set_accent(&mut theme.chat_follower, val);
+        return;
+    }
+    if sc.contains(".gift")
+        && matches!(
+            key.as_str(),
+            "color" | "border-color" | "background" | "accent-color"
+        )
+    {
+        set_accent(&mut theme.gift, val);
+        return;
+    }
+    if sc.contains(".share")
+        && matches!(
+            key.as_str(),
+            "color" | "border-color" | "background" | "accent-color"
+        )
+    {
+        set_accent(&mut theme.share, val);
+        return;
+    }
+    if sc.contains(".like")
+        && matches!(
+            key.as_str(),
+            "color" | "border-color" | "background" | "accent-color"
+        )
+    {
+        set_accent(&mut theme.like, val);
+        return;
+    }
+    if sc.contains(".join")
+        && matches!(
+            key.as_str(),
+            "color" | "border-color" | "background" | "accent-color"
+        )
+    {
+        set_accent(&mut theme.join, val);
+        return;
+    }
+    if sc.contains(".chat")
+        && matches!(
+            key.as_str(),
+            "color" | "border-color" | "background" | "accent-color"
+        )
+    {
+        set_accent(&mut theme.chat, val);
+        return;
+    }
+
+    match key.as_str() {
+        "--card-bg" | "background" | "background-color" => {
+            if let Some(c) = parse_css_color_rgba(val) {
+                theme.card_bg = c;
+            }
+        }
+        "--card-text" | "color" => {
+            if let Some(c) = parse_css_color_rgba(val) {
+                theme.card_text = c;
+            }
+        }
+        "--card-radius" | "border-radius" => {
+            if let Some(px) = parse_css_px(val) {
+                theme.corner_radius = px.round().clamp(0.0, 28.0) as u8;
+                if theme.corner_radius >= 4 {
+                    theme.corner_bars = false;
+                }
+            }
+        }
+        "--border-width" | "border-width" => {
+            if let Some(px) = parse_css_px(val) {
+                theme.border_width = px.clamp(0.0, 8.0);
+            }
+        }
+        "--inner-border" => {
+            if parse_css_bool(val) == Some(false) {
+                theme.inner_border = None;
+            } else if let Some(c) = parse_css_color_rgba(val) {
+                theme.inner_border = if c[3] == 0 { None } else { Some(c) };
+            }
+        }
+        "--avatar-brackets" => {
+            if let Some(b) = parse_css_bool(val) {
+                theme.avatar_brackets = b;
+            }
+        }
+        "--corner-bars" => {
+            if let Some(b) = parse_css_bool(val) {
+                theme.corner_bars = b;
+            }
+        }
+        "--font-size" | "font-size" => {
+            if let Some(px) = parse_css_px(val) {
+                theme.font_size = px.clamp(9.0, 18.0);
+            }
+        }
+        "--follow-color" => {
+            set_accent(&mut theme.follow, val);
+            set_accent(&mut theme.chat_follower, val);
+        }
+        "--gift-color" => set_accent(&mut theme.gift, val),
+        "--share-color" => set_accent(&mut theme.share, val),
+        "--like-color" => set_accent(&mut theme.like, val),
+        "--join-color" => set_accent(&mut theme.join, val),
+        "--sub-color" => set_accent(&mut theme.subscribe, val),
+        "--host-color" => set_accent(&mut theme.host, val),
+        "--chat-color" => set_accent(&mut theme.chat, val),
+        _ => {}
+    }
+}
+
+/// Compiles user CSS rules / custom properties into a flat native `CompiledFeedTheme` struct
+/// (0 MB Chromium overhead, parsed only when CSS text changes).
+pub fn compile_feed_theme_css(raw_css: &str, light_cards: bool) -> CompiledFeedTheme {
+    let mut theme = CompiledFeedTheme::default_for(light_cards);
+    let cleaned = strip_css_comments(raw_css);
+    if cleaned.trim().is_empty() {
+        return theme;
+    }
+
+    let parse_decls = |theme: &mut CompiledFeedTheme, scope: &str, block: &str| {
+        for decl in block.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                apply_css_decl(theme, scope, k, v);
+            }
+        }
+    };
+
+    if cleaned.contains('{') {
+        let mut rest = cleaned.as_str();
+        while let Some(open_idx) = rest.find('{') {
+            let selector = &rest[..open_idx];
+            let after_open = &rest[open_idx + 1..];
+            if let Some(close_idx) = after_open.find('}') {
+                parse_decls(&mut theme, selector, &after_open[..close_idx]);
+                rest = &after_open[close_idx + 1..];
+            } else {
+                parse_decls(&mut theme, selector, after_open);
+                break;
+            }
+        }
+    } else {
+        parse_decls(&mut theme, ":root", &cleaned);
+    }
+
+    theme
 }
