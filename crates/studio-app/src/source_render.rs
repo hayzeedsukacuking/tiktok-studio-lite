@@ -437,6 +437,192 @@ pub fn render_alert_box_png(
     let radius_2x = (theme.corner_radius as f32) * 2.0;
     let border_2x = (theme.border_width * 2.0).clamp(0.0, 14.0);
 
+    // Full-card custom image mode: replaces the entire tactical frame/ribbon with the user's
+    // imported PNG/JPG/WEBP/GIF artwork and renders only clean dynamic placeholders on top
+    // (circular profile avatar, uppercase username + event tag, and alert message text).
+    if let Some(bg_src) = spec.bg_image {
+        let tint_rgba = spec.bg_override_rgba.unwrap_or([0, 0, 0, 0]);
+        draw_rounded_body(
+            &mut img,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            radius_2x,
+            0.0,
+            tint_rgba,
+            [0, 0, 0, 0],
+            Some(bg_src),
+        );
+
+        // 1. Clean circular profile photo (or monogram) placeholder on the left
+        let av_sz = 84_i32;
+        let av_x = 28_i32;
+        let av_y = ((h as i32) - av_sz) / 2;
+        let av_cx = av_x as f32 + av_sz as f32 * 0.5;
+        let av_cy = av_y as f32 + av_sz as f32 * 0.5;
+        let av_r = av_sz as f32 * 0.5;
+        let ring_col = [
+            pal.frame_outer[0],
+            pal.frame_outer[1],
+            pal.frame_outer[2],
+            235,
+        ];
+
+        if let Some(av) = spec.avatar {
+            let resized = image::imageops::resize(
+                av,
+                av_sz as u32,
+                av_sz as u32,
+                image::imageops::FilterType::CatmullRom,
+            );
+            for py in 0..av_sz {
+                for px in 0..av_sz {
+                    let dx = (av_x + px) as f32 + 0.5 - av_cx;
+                    let dy = (av_y + py) as f32 + 0.5 - av_cy;
+                    let dist = dx.hypot(dy);
+                    let cov = (av_r - dist + 0.5).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let mut p = resized.get_pixel(px as u32, py as u32).0;
+                        p[3] = ((p[3] as f32) * cov).round() as u8;
+                        blend_rgba(&mut img, av_x + px, av_y + py, p);
+                    }
+                }
+            }
+        } else {
+            for py in 0..av_sz {
+                for px in 0..av_sz {
+                    let dx = (av_x + px) as f32 + 0.5 - av_cx;
+                    let dy = (av_y + py) as f32 + 0.5 - av_cy;
+                    let dist = dx.hypot(dy);
+                    let cov = (av_r - dist + 0.5).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (235.0 * cov).round() as u8;
+                        blend_rgba(
+                            &mut img,
+                            av_x + px,
+                            av_y + py,
+                            [pal.avatar_bg[0], pal.avatar_bg[1], pal.avatar_bg[2], a],
+                        );
+                    }
+                }
+            }
+            let monogram: String = spec
+                .username
+                .chars()
+                .find(|c| c.is_ascii_alphanumeric())
+                .or_else(|| spec.username.chars().find(|c| c.is_alphanumeric()))
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "U".to_string());
+            #[cfg(target_os = "windows")]
+            win32_text::draw_text_onto(
+                &mut img,
+                &monogram,
+                "Segoe UI",
+                36,
+                true,
+                [pal.avatar_fg[0], pal.avatar_fg[1], pal.avatar_fg[2], 255],
+                av_x,
+                av_y,
+                av_sz,
+                av_sz,
+                true,
+            );
+        }
+        // Crisp 3px circular accent ring around avatar
+        for py in (av_y - 3)..=(av_y + av_sz + 3) {
+            for px in (av_x - 3)..=(av_x + av_sz + 3) {
+                let dist = (px as f32 + 0.5 - av_cx).hypot(py as f32 + 0.5 - av_cy);
+                let ring_d = (dist - (av_r - 1.5)).abs();
+                let cov = (2.0 - ring_d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let mut rc = ring_col;
+                    rc[3] = ((rc[3] as f32) * cov).round() as u8;
+                    blend_rgba(&mut img, px, py, rc);
+                }
+            }
+        }
+
+        // 2. Clean username + event label + body message placeholders with drop shadow
+        let display_name: String = spec.username.trim().chars().take(22).collect();
+        let display_name = if display_name.is_empty() {
+            "Viewer".to_string()
+        } else {
+            display_name
+        };
+        let event_tag = match spec.kind {
+            AlertKind::Follow => "FOLLOW".to_string(),
+            AlertKind::Gift => format!("GIFT x{}", spec.count.max(1)),
+            AlertKind::Share => "SHARE".to_string(),
+        };
+        let header_line = format!("{display_name}  •  {event_tag}");
+        let text_x = av_x + av_sz + 24;
+        let text_w = (w as i32) - text_x - 24;
+        let body_font_px = (theme.font_size * 2.1).round().clamp(18.0, 36.0) as i32;
+
+        #[cfg(target_os = "windows")]
+        {
+            // Drop shadow + crisp header (Username • EVENT)
+            win32_text::draw_text_onto(
+                &mut img,
+                &header_line,
+                "Segoe UI",
+                28,
+                true,
+                [0, 0, 0, 210],
+                text_x + 2,
+                30 + 2,
+                text_w,
+                40,
+                false,
+            );
+            win32_text::draw_text_onto(
+                &mut img,
+                &header_line,
+                "Segoe UI",
+                28,
+                true,
+                [255, 255, 255, 255],
+                text_x,
+                30,
+                text_w,
+                40,
+                false,
+            );
+            // Drop shadow + crisp body message (Follow / Gift / Share details)
+            win32_text::draw_text_onto(
+                &mut img,
+                spec.body_text,
+                "Segoe UI",
+                body_font_px,
+                false,
+                [0, 0, 0, 210],
+                text_x + 2,
+                74 + 2,
+                text_w,
+                56,
+                false,
+            );
+            win32_text::draw_text_onto(
+                &mut img,
+                spec.body_text,
+                "Segoe UI",
+                body_font_px,
+                false,
+                body_fg,
+                text_x,
+                74,
+                text_w,
+                56,
+                false,
+            );
+        }
+
+        img.save(out_path)
+            .map_err(|e| format!("Failed to save Alert Box PNG: {e}"))?;
+        return Ok((w, h));
+    }
+
     // 1. Left tactical avatar frame (64x64) with optional 4 L-shaped corner brackets + gold bezel
     let av_x = 18_i32;
     let av_y = 32_i32;
