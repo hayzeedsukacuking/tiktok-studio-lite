@@ -2915,12 +2915,17 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         backgroundColor: '#00000000',
         webPreferences: {
           offscreen: true,
-          partition: 'persist:browser_sources',
           contextIsolation: true,
           nodeIntegration: false,
-          sandbox: true,
           backgroundThrottling: false,
         },
+      });
+      win.webContents.on('render-process-gone', (_e, details) => {
+        logDebug(`render-process-gone reason=${details && details.reason} exitCode=${details && details.exitCode}`);
+      });
+      win.webContents.on('did-fail-provisional-load', (_e, code, desc, failedUrl) => {
+        if (code === -3) return;
+        logDebug(`did-fail-provisional-load code=${code} desc=${desc} url=${failedUrl}`);
       });
       win.webContents.setUserAgent(
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'

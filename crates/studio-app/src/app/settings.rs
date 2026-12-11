@@ -900,6 +900,7 @@ impl StudioLiteApp {
         let mut pick_alert_bg_img_props = false;
         let mut clear_alert_bg_img_props = false;
         let mut alert_feed_modified = false;
+        let mut clicked_done_props = false;
         let mut alert_feed_settings = self.profile.live_feed_settings.clone();
         let is_alert_layer = self
             .active_scene()
@@ -1886,6 +1887,24 @@ impl StudioLiteApp {
                 if t_mod {
                     trigger_transform_only = Some(layer.clone());
                 }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let done_btn = egui::Button::new(
+                        RichText::new("Done")
+                            .color(Color32::WHITE)
+                            .strong()
+                            .size(12.0),
+                    )
+                    .fill(OBS_BLUE_SELECTED)
+                    .stroke(Stroke::new(1.0_f32, OBS_BLUE_ACCENT))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(84.0, 28.0));
+                    if ui.add(done_btn).clicked() {
+                        clicked_done_props = true;
+                    }
+                });
             },
         );
 
@@ -1941,6 +1960,10 @@ impl StudioLiteApp {
             self.pending_auto_frame_layers.remove(&l.id);
             self.push_single_layer_transform(&l);
             self.save_profile();
+        }
+        if clicked_done_props {
+            self.save_profile();
+            open = false;
         }
         if !open {
             self.edit_source_layer_id = None;
@@ -3448,6 +3471,7 @@ impl StudioLiteApp {
             return;
         }
         let mut open = self.show_settings_modal;
+        let mut clicked_done_settings = false;
         let mut changed_canvas = false;
         let mut run_speedtest_calc = false;
         let mut browse_record_dir = false;
@@ -4142,6 +4166,23 @@ impl StudioLiteApp {
                         }
                     });
                 });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let done_btn = egui::Button::new(
+                        RichText::new("Done")
+                            .color(Color32::WHITE)
+                            .strong()
+                            .size(12.0),
+                    )
+                    .fill(OBS_BLUE_SELECTED)
+                    .stroke(Stroke::new(1.0_f32, OBS_BLUE_ACCENT))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(84.0, 28.0));
+                    if ui.add(done_btn).clicked() {
+                        clicked_done_settings = true;
+                    }
+                });
             },
         );
 
@@ -4192,6 +4233,10 @@ impl StudioLiteApp {
         }
         if changed_canvas {
             self.mark_scene_dirty();
+        }
+        if clicked_done_settings {
+            self.save_profile();
+            open = false;
         }
         if !open {
             self.capturing_hotkey = None;
