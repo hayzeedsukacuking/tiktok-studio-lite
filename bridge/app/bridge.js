@@ -14,7 +14,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const electron = require('electron');
-const { app, session, BrowserWindow, nativeImage } = electron;
+const { app, session, BrowserWindow, nativeImage, webFrameMain } = electron;
 const {
   createProtoCodec,
   dispatchRpcLine,
@@ -156,7 +156,7 @@ for (const [flag, val] of [
   ],
   ['disk-cache-size', '1048576'],
   ['media-cache-size', '1048576'],
-  ['renderer-process-limit', '2'],
+  ['renderer-process-limit', '4'],
 ]) {
   if (val === null) {
     app.commandLine.appendSwitch(flag);
@@ -167,6 +167,21 @@ for (const [flag, val] of [
 
 // Keep headless process alive with zero BrowserWindows open
 app.on('window-all-closed', () => {});
+app.on('child-process-gone', (_e, details) => {
+  if (!details) return;
+  const line = `child-process-gone type=${details.type} reason=${details.reason} exitCode=${details.exitCode} name=${details.name || ''}`;
+  for (const rec of state.browserWindows.values()) {
+    if (rec && typeof rec.logDebug === 'function') {
+      rec.logDebug(line);
+    }
+  }
+  if (details.reason === 'launch-failed' || details.reason === 'crashed' || details.reason === 'oom') {
+    sendEvent('bridge.warn', {
+      stage: 'childProcessGone',
+      message: line,
+    });
+  }
+});
 
 const state = {
   ttnetReady: false,
@@ -2981,12 +2996,15 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         const loc = c.sourceId ? ` (${c.sourceId}:${c.line})` : c.line ? ` (line ${c.line})` : '';
         logDebug(`console[${c.level}] ${c.message}${loc}`);
       });
+      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       win.webContents.on('render-process-gone', (_e, details) => {
         logDebug(`render-process-gone reason=${details && details.reason} exitCode=${details && details.exitCode}`);
       });
-      win.webContents.on('did-fail-provisional-load', (_e, code, desc, failedUrl) => {
-        if (code === -3) return;
-        logDebug(`did-fail-provisional-load code=${code} desc=${desc} url=${failedUrl}`);
+      win.webContents.on('did-fail-provisional-load', (_e, code, desc, failedUrl, isMainFrame) => {
+        if (code === -3 && isMainFrame !== false) return;
+        logDebug(
+          `did-fail-provisional-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${failedUrl}`
+        );
       });
       const rawSessionUa =
         (win.webContents.session && win.webContents.session.getUserAgent()) ||
@@ -3017,6 +3035,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         previewTimer: null,
         captureTimer: null,
         url: validUrl,
+        logDebug,
       };
       state.browserWindows.set(clientId, rec);
 
@@ -3153,6 +3172,37 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           }
         }
       });
+      win.webContents.on('did-frame-finish-load', (_e, isMainFrame, frameProcessId, frameRoutingId) => {
+        if (isMainFrame || shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
+          return;
+        }
+        try {
+          const frame =
+            webFrameMain && typeof webFrameMain.fromId === 'function'
+              ? webFrameMain.fromId(frameProcessId, frameRoutingId)
+              : null;
+          if (!frame || frame.isDestroyed()) return;
+          const frameUrl = String(frame.url || '');
+          if (!frameUrl.startsWith('http://') && !frameUrl.startsWith('https://')) return;
+          logDebug(`subframe-finish-load url=${frameUrl}`);
+          frame
+            .executeJavaScript(buildBrowserVisibilityOverrideScript())
+            .then((vis) => {
+              if (vis && vis.error) {
+                logDebug(`subframe visibility err=${vis.error} url=${frameUrl}`);
+              } else {
+                logDebug(
+                  `subframe visibility before=${vis && vis.before} after=${vis && vis.after} hasFocus=${vis && vis.hasFocus} url=${frameUrl}`
+                );
+              }
+            })
+            .catch((err) => {
+              logDebug(`subframe visibility err=${String(err)} url=${frameUrl}`);
+            });
+        } catch (err) {
+          logDebug(`did-frame-finish-load err=${String(err)}`);
+        }
+      });
       win.webContents.on('did-finish-load', () => {
         logDebug(`did-finish-load url=${win.webContents.getURL()}`);
         if (shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) return;
@@ -3161,14 +3211,16 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           .then((img) => enqueueImageFrame(img, 'capturePage'))
           .catch((e) => logDebug(`capturePage err=${String(e)}`));
       });
-      win.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
-        if (code === -3) return;
-        logDebug(`did-fail-load code=${code} desc=${desc} url=${failedUrl}`);
-        sendEvent('bridge.warn', {
-          stage: 'browserSource',
-          layerId: clientId,
-          message: `Browser source load failed (${code}: ${desc}) for ${failedUrl || validUrl}`,
-        });
+      win.webContents.on('did-fail-load', (_e, code, desc, failedUrl, isMainFrame) => {
+        if (code === -3 && isMainFrame !== false) return;
+        logDebug(`did-fail-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${failedUrl}`);
+        if (isMainFrame !== false) {
+          sendEvent('bridge.warn', {
+            stage: 'browserSource',
+            layerId: clientId,
+            message: `Browser source load failed (${code}: ${desc}) for ${failedUrl || validUrl}`,
+          });
+        }
       });
       win.webContents.on('paint', (_evt, _dirty, image) => {
         enqueueImageFrame(image, 'paint');

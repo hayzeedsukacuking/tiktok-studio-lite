@@ -317,10 +317,18 @@ pub fn runtime_needs_restage(project_root: &Path, source_dir: &Path) -> bool {
 
 /// Lean Chromium + V8 flags passed to the headless bridge so Electron skips GPU process allocation,
 /// caps V8 heap and disk caches, and keeps CPU/VRAM free for games while still allowing on-demand
-/// software-rendered Official Browser Login if requested.
+/// software-rendered Official Browser Login and offscreen Browser Sources (including cross-origin
+/// OOPIF embeds such as YouTube/TikTok inside SociaBuzz/Saweria Mediashare).
+/// `--no-sandbox` is required on Windows because `TikTok LIVE Studio.exe` embeds
+/// `requestedExecutionLevel="highestAvailable"` and is staged under `%LOCALAPPDATA%\Programs`
+/// without `ALL APPLICATION PACKAGES` ACLs; without it, sandboxed renderers and cross-origin OOPIFs
+/// abort on launch with `exitCode=18`. `contextIsolation: true` and `nodeIntegration: false` remain
+/// enforced on every BrowserWindow.
 pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
+    "--no-sandbox",
     "--disable-gpu",
     "--in-process-gpu",
+    "--autoplay-policy=no-user-gesture-required",
     "--disable-background-networking",
     "--disable-component-update",
     "--disable-domain-reliability",
@@ -337,8 +345,8 @@ pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
     "--disable-features=MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess",
     "--disk-cache-size=1048576",
     "--media-cache-size=1048576",
-    "--renderer-process-limit=1",
-    "--js-flags=--max-old-space-size=64",
+    "--renderer-process-limit=4",
+    "--js-flags=--max-old-space-size=192",
 ];
 
 pub struct BridgeSpawnConfig {
@@ -1000,8 +1008,10 @@ mod tests {
 
     #[test]
     fn headless_electron_args_disable_gpu_cap_v8_and_preserve_software_login() {
+        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--no-sandbox"));
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu"));
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--in-process-gpu"));
+        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--autoplay-policy=no-user-gesture-required"));
         // Keep software compositing enabled so offscreen Browser Source paint events fire cleanly.
         assert!(!HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu-compositing"));
         assert!(
