@@ -211,17 +211,17 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     } else if input.is_live || input.is_recording {
         if input.focused { 1024 } else { 960 }
     } else if !input.focused {
-        1280
+        1024
     } else {
-        1920
+        1280
     };
     let drop_preview_buffers = !input.preview_enabled || preview_paused_by_eco;
     // Never trigger MediaSDK GPU-to-disk JPEG CreateSnapshot while unfocused during active
     // streaming/recording (protects 3D games / heavy shaders from GPU pipeline stalls).
     let allow_mediasdk_snapshot =
         preview_active && (input.focused || !(input.is_live || input.is_recording));
-    let fast_preview_scale =
-        input.is_live || input.is_recording || input.eco_mode || !input.focused;
+    // COLORONCOLOR GDI stretch + fast Triangle overlay scaling keeps 60 FPS preview & drag smooth.
+    let fast_preview_scale = true;
 
     RuntimeCadence {
         preview_interval_ms,

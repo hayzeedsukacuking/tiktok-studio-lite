@@ -517,6 +517,7 @@ pub(super) struct PreviewJob {
     pub(super) has_mediasdk_capture_layer: bool,
     pub(super) allow_mediasdk_snapshot: bool,
     pub(super) fast_scale: bool,
+    pub(super) is_dragging: bool,
     pub(super) client_opt: Option<Arc<BridgeClient>>,
 }
 
@@ -552,26 +553,31 @@ pub(super) fn spawn_preview_worker(
                     .unwrap_or((1280, 720));
 
                 let mut frame_img = None;
-                let local_res =
-                    if job.has_camera_or_media && !job.studio_mode && job.client_opt.is_some() {
-                        None
-                    } else if let Ok(mut guard) = cache.lock() {
-                        compose_local_obs_preview(
-                            job.canvas_w,
-                            job.canvas_h,
-                            &job.layers,
-                            &mut guard,
-                            job.target_phys_size,
-                            job.fast_scale,
-                        )
-                    } else {
-                        None
-                    };
+                let local_res = if job.has_camera_or_media
+                    && !job.is_dragging
+                    && !job.studio_mode
+                    && job.client_opt.is_some()
+                {
+                    None
+                } else if let Ok(mut guard) = cache.lock() {
+                    compose_local_obs_preview(
+                        job.canvas_w,
+                        job.canvas_h,
+                        &job.layers,
+                        &mut guard,
+                        job.target_phys_size,
+                        job.fast_scale || job.is_dragging,
+                    )
+                } else {
+                    None
+                };
 
                 // MediaSDK GPU-to-disk snapshot is only a fallback for camera/media/mobile-cast
-                // or occluded windows where local GDI capture failed.
-                let snap_cooldown_ms = if job.has_camera_or_media { 16 } else { 300 };
-                let snap_cooldown_ok = (job.allow_mediasdk_snapshot || job.has_camera_or_media)
+                // or occluded windows where local GDI capture failed. During active mouse drag,
+                // skip slow disk JPEG round-trips so moving/resizing sources stays fluid at 60 FPS.
+                let snap_cooldown_ms = if job.has_camera_or_media { 16 } else { 33 };
+                let snap_cooldown_ok = !job.is_dragging
+                    && (job.allow_mediasdk_snapshot || job.has_camera_or_media)
                     && last_mediasdk_snap.elapsed() >= Duration::from_millis(snap_cooldown_ms);
                 let should_query_mediasdk = snap_cooldown_ok
                     && !job.studio_mode
@@ -599,7 +605,8 @@ pub(super) fn spawn_preview_worker(
 
                 if frame_img.is_none()
                     && let Some(res) = local_res
-                    && (!res.needs_mediasdk_fallback
+                    && (job.is_dragging
+                        || !res.needs_mediasdk_fallback
                         || !job.has_mediasdk_capture_layer
                         || job.studio_mode)
                 {
@@ -2638,7 +2645,13 @@ impl StudioLiteApp {
             self.trigger_scene_sync();
         }
 
-        if let Some(preview_ms) = cadence.preview_interval_ms
+        let is_dragging = self.active_drag.is_some();
+        let effective_preview_ms = if is_dragging {
+            Some(16)
+        } else {
+            cadence.preview_interval_ms
+        };
+        if let Some(preview_ms) = effective_preview_ms
             && self.last_preview_tick.elapsed() >= Duration::from_millis(preview_ms)
             && !self.preview_inflight.swap(true, Ordering::SeqCst)
         {
@@ -2698,7 +2711,8 @@ impl StudioLiteApp {
                 has_camera_or_media,
                 has_mediasdk_capture_layer,
                 allow_mediasdk_snapshot: cadence.allow_mediasdk_snapshot,
-                fast_scale: cadence.fast_preview_scale,
+                fast_scale: cadence.fast_preview_scale || is_dragging,
+                is_dragging,
                 client_opt,
             };
             if self.preview_worker_tx.try_send(job).is_err() {

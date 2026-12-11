@@ -507,13 +507,14 @@ impl PreviewImageCache {
         }
     }
 
-    pub fn get_or_resize_catmull_rom(
+    pub fn get_or_resize_filtered(
         &mut self,
         path: &str,
         dst_w: u32,
         dst_h: u32,
         layer_src: (f32, f32),
         crop: (f32, f32, f32, f32),
+        fast_scale: bool,
     ) -> Option<&RgbaImage> {
         if path.is_empty() || dst_w == 0 || dst_h == 0 {
             return None;
@@ -536,6 +537,11 @@ impl PreviewImageCache {
         );
         let cache_key = (path.to_string(), dst_w, dst_h, src_rect);
         if !self.resized.contains_key(&cache_key) {
+            let filter = if fast_scale {
+                FilterType::Triangle
+            } else {
+                FilterType::CatmullRom
+            };
             let (cx, cy, cw, ch) = src_rect;
             let is_full =
                 cx == 0 && cy == 0 && cw == orig.width() as i32 && ch == orig.height() as i32;
@@ -543,7 +549,7 @@ impl PreviewImageCache {
                 if orig.width() == dst_w && orig.height() == dst_h {
                     orig.clone()
                 } else {
-                    image::imageops::resize(orig, dst_w, dst_h, FilterType::CatmullRom)
+                    image::imageops::resize(orig, dst_w, dst_h, filter)
                 }
             } else {
                 let cropped =
@@ -552,7 +558,7 @@ impl PreviewImageCache {
                 if cropped.width() == dst_w && cropped.height() == dst_h {
                     cropped
                 } else {
-                    image::imageops::resize(&cropped, dst_w, dst_h, FilterType::CatmullRom)
+                    image::imageops::resize(&cropped, dst_w, dst_h, filter)
                 }
             };
             if self.resized.len() >= 16 {
@@ -1751,7 +1757,33 @@ pub fn compose_local_obs_preview(
     let mut pixels = vec![Color32::from_rgb(11, 13, 17); out_w * out_h];
     let mut needs_mediasdk_fallback = false;
 
-    for layer in layers {
+    // Skip layers completely occluded beneath a full-canvas opaque layer (e.g. Display Capture
+    // stacked above a Game Capture) so hidden sources never waste GDI captures or trigger slow
+    // MediaSDK fallback snapshots.
+    let mut start_idx = 0usize;
+    for (idx, layer) in layers.iter().enumerate().rev() {
+        if !layer.visible {
+            continue;
+        }
+        let is_opaque_full = match layer.kind {
+            LayerKind::Monitor => true,
+            LayerKind::Color => layer.color_rgba[3] == 255,
+            _ => false,
+        };
+        if !is_opaque_full {
+            continue;
+        }
+        let lx0 = (layer.x * scale_x).round() as i32;
+        let ly0 = (layer.y * scale_y).round() as i32;
+        let lx1 = ((layer.x + layer.width) * scale_x).round() as i32;
+        let ly1 = ((layer.y + layer.height) * scale_y).round() as i32;
+        if lx0 <= 0 && ly0 <= 0 && lx1 >= out_w as i32 && ly1 >= out_h as i32 {
+            start_idx = idx;
+            break;
+        }
+    }
+
+    for layer in &layers[start_idx..] {
         if !layer.visible {
             continue;
         }
@@ -1859,7 +1891,7 @@ pub fn compose_local_obs_preview(
             | LayerKind::ImageSlideshow
             | LayerKind::Browser
             | LayerKind::AlertBox => {
-                if let Some(resized) = image_cache.get_or_resize_catmull_rom(
+                if let Some(resized) = image_cache.get_or_resize_filtered(
                     &layer.image_path,
                     dst_w as u32,
                     dst_h as u32,
@@ -1870,6 +1902,7 @@ pub fn compose_local_obs_preview(
                         layer.crop_right,
                         layer.crop_bottom,
                     ),
+                    fast_scale,
                 ) {
                     blit_rgba_onto_canvas(
                         &mut pixels,

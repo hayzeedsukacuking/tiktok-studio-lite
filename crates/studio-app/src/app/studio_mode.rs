@@ -1984,7 +1984,7 @@ impl StudioLiteApp {
                         let target_id = drag_state.layer_id.clone();
                         let handle = drag_state.handle;
                         let should_push =
-                            drag_state.last_bridge_push.elapsed() >= Duration::from_millis(70);
+                            drag_state.last_bridge_push.elapsed() >= Duration::from_millis(100);
                         if should_push {
                             drag_state.last_bridge_push = Instant::now();
                         }
@@ -2003,6 +2003,7 @@ impl StudioLiteApp {
                             updated_clone = Some(l.clone());
                         }
                         self.snap_guides = guides;
+                        ui.ctx().request_repaint();
                         if should_push && let Some(layer_copy) = updated_clone {
                             self.push_single_layer_transform(&layer_copy);
                         }
