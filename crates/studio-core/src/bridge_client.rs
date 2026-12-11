@@ -320,7 +320,6 @@ pub fn runtime_needs_restage(project_root: &Path, source_dir: &Path) -> bool {
 /// software-rendered Official Browser Login if requested.
 pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
     "--disable-gpu",
-    "--disable-gpu-compositing",
     "--in-process-gpu",
     "--disable-background-networking",
     "--disable-component-update",
@@ -1018,8 +1017,9 @@ mod tests {
     #[test]
     fn headless_electron_args_disable_gpu_cap_v8_and_preserve_software_login() {
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu-compositing"));
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--in-process-gpu"));
+        // Keep software compositing enabled so offscreen Browser Source paint events fire cleanly.
+        assert!(!HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu-compositing"));
         assert!(
             HEADLESS_ELECTRON_ARGS
                 .iter()

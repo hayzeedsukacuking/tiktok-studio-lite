@@ -123,11 +123,11 @@ const userDataDir =
 fs.mkdirSync(userDataDir, { recursive: true });
 app.setPath('userData', userDataDir);
 
-// Headless bridge never renders UI except on-demand Browser Login; avoid GPU process VRAM/RAM.
+// Headless bridge never renders UI except on-demand Browser Login & offscreen Browser Sources.
+// Keep software compositing enabled (no --disable-gpu-compositing) so offscreen `paint` events fire.
 app.disableHardwareAcceleration();
 for (const [flag, val] of [
   ['disable-gpu', null],
-  ['disable-gpu-compositing', null],
   ['in-process-gpu', null],
   ['disable-background-networking', null],
   ['disable-component-update', null],
@@ -2896,24 +2896,25 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     });
     const visualId = (res && res.visualId) || null;
     if (visualId) {
-      // Use a hidden off-monitor software-rendered BrowserWindow (offscreen: false) because
-      // Electron's offscreen paint event does not fire when --disable-gpu-compositing is set.
+      const debugLogPath = path.join(frameDir, `browser_${safeId}_debug.log`);
+      const logDebug = (msg) => {
+        try {
+          fs.appendFileSync(debugLogPath, `[${new Date().toISOString()}] ${msg}\n`);
+        } catch {}
+      };
+      try {
+        fs.writeFileSync(debugLogPath, `[${new Date().toISOString()}] init url=${validUrl} size=${bw}x${bh}@${bfps}\n`);
+      } catch {}
+
       const win = new BrowserWindow({
-        x: -32000,
-        y: -32000,
         width: bw,
         height: bh,
         show: false,
         frame: false,
         transparent: true,
-        hasShadow: false,
-        resizable: false,
-        skipTaskbar: true,
-        focusable: false,
         backgroundColor: '#00000000',
-        paintWhenInitiallyHidden: true,
         webPreferences: {
-          offscreen: false,
+          offscreen: true,
           partition: 'persist:browser_sources',
           contextIsolation: true,
           nodeIntegration: false,
@@ -2921,51 +2922,54 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           backgroundThrottling: false,
         },
       });
-      try {
-        win.setIgnoreMouseEvents(true);
-      } catch {}
       win.webContents.setUserAgent(
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
       );
+      win.webContents.setFrameRate(bfps);
+      try {
+        win.webContents.startPainting();
+      } catch {}
       win.webContents.setAudioMuted(muted);
       const rec = {
         win,
         visualId,
         slot: 1,
-        captureInflight: false,
-        lastPng: null,
-        captureTimer: null,
-        flushTimer: null,
+        lastPaintAt: 0,
+        paintInflight: false,
+        paintCount: 0,
         pendingPng: null,
+        lastPng: null,
+        flushTimer: null,
+        captureTimer: null,
         url: validUrl,
       };
       state.browserWindows.set(clientId, rec);
 
-      const intervalMs = Math.max(50, Math.floor(1000 / Math.min(bfps, 20)));
-      const captureTick = async () => {
-        if (
-          shuttingDown ||
-          rec.captureInflight ||
-          state.browserWindows.get(clientId) !== rec ||
-          !rec.win ||
-          rec.win.isDestroyed()
-        ) {
+      const minIntervalMs = Math.max(33, Math.floor(1000 / bfps));
+      const flushPng = () => {
+        if (shuttingDown || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
           return;
         }
-        rec.captureInflight = true;
+        const png = rec.pendingPng;
+        if (!png || png.length === 0) return;
+        const elapsed = Date.now() - rec.lastPaintAt;
+        if (elapsed < minIntervalMs) {
+          if (!rec.flushTimer) {
+            rec.flushTimer = setTimeout(() => {
+              rec.flushTimer = null;
+              flushPng();
+            }, minIntervalMs - elapsed);
+          }
+          return;
+        }
+        rec.pendingPng = null;
+        if (rec.lastPng && rec.lastPng.length === png.length && Buffer.compare(rec.lastPng, png) === 0) {
+          return;
+        }
+        rec.lastPng = png;
+        rec.lastPaintAt = Date.now();
+        rec.paintInflight = true;
         try {
-          const image = await rec.win.webContents.capturePage();
-          if (!image || image.isEmpty()) {
-            return;
-          }
-          const png = image.toPNG();
-          if (!png || png.length === 0) {
-            return;
-          }
-          if (rec.lastPng && rec.lastPng.length === png.length && Buffer.compare(rec.lastPng, png) === 0) {
-            return;
-          }
-          rec.lastPng = png;
           const targetPath = rec.slot === 0 ? slot0 : slot1;
           rec.slot = rec.slot === 0 ? 1 : 0;
           fs.writeFileSync(targetPath, png);
@@ -2974,17 +2978,42 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
             fs.writeFileSync(tmpLatest, png);
             fs.renameSync(tmpLatest, latestPath);
           } catch {}
-          await callMediaSdk('ls_image.SetFile', {
+          callMediaSdk('ls_image.SetFile', {
             visualId: rec.visualId,
             path: targetPath,
-          }).catch(() => {});
-        } catch {
-        } finally {
-          rec.captureInflight = false;
+          })
+            .catch(() => {})
+            .finally(() => {
+              rec.paintInflight = false;
+              if (rec.pendingPng && state.browserWindows.get(clientId) === rec) {
+                flushPng();
+              }
+            });
+          return;
+        } catch {}
+        rec.paintInflight = false;
+      };
+
+      const enqueueImageFrame = (image, tag) => {
+        if (shuttingDown || state.browserWindows.get(clientId) !== rec || !image || image.isEmpty()) {
+          return;
         }
+        try {
+          const png = image.toPNG();
+          if (png && png.length > 0) {
+            rec.paintCount += 1;
+            if (rec.paintCount <= 5) {
+              const sz = image.getSize();
+              logDebug(`${tag} #${rec.paintCount} ${sz.width}x${sz.height} bytes=${png.length}`);
+            }
+            rec.pendingPng = png;
+            flushPng();
+          }
+        } catch {}
       };
 
       win.webContents.on('dom-ready', () => {
+        logDebug('dom-ready');
         if (!win.isDestroyed()) {
           win.webContents
             .insertCSS('html, body { background: transparent !important; overflow: hidden !important; }')
@@ -2992,27 +3021,29 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           if (customCss) {
             win.webContents.insertCSS(customCss).catch(() => {});
           }
-          try {
-            win.showInactive();
-            win.setPosition(-32000, -32000);
-          } catch {}
         }
       });
       win.webContents.on('did-finish-load', () => {
-        captureTick().catch(() => {});
+        logDebug(`did-finish-load url=${win.webContents.getURL()}`);
+        if (shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) return;
+        win.webContents
+          .capturePage()
+          .then((img) => enqueueImageFrame(img, 'capturePage'))
+          .catch((e) => logDebug(`capturePage err=${String(e)}`));
       });
       win.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
         if (code === -3) return;
+        logDebug(`did-fail-load code=${code} desc=${desc} url=${failedUrl}`);
         sendEvent('bridge.warn', {
           stage: 'browserSource',
           layerId: clientId,
           message: `Browser source load failed (${code}: ${desc}) for ${failedUrl || validUrl}`,
         });
       });
-      rec.captureTimer = setInterval(() => {
-        captureTick().catch(() => {});
-      }, intervalMs);
-      win.loadURL(validUrl).catch(() => {});
+      win.webContents.on('paint', (_evt, _dirty, image) => {
+        enqueueImageFrame(image, 'paint');
+      });
+      win.loadURL(validUrl).catch((e) => logDebug(`loadURL err=${String(e)}`));
     }
 
     return {
