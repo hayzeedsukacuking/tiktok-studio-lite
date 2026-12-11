@@ -74,6 +74,7 @@ const {
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
   sanitizeBrowserUserAgent,
+  isSolidOpaqueWhiteBgra,
   buildSceneLayerSignature,
   browserFrameArtifactFilenames,
   isManagedBrowserFrameFile,
@@ -2370,4 +2371,26 @@ test('sanitizeBrowserUserAgent removes Electron and app tokens while preserving 
   );
 
   assert.equal(sanitizeBrowserUserAgent(''), '');
+});
+
+test('isSolidOpaqueWhiteBgra detects full opaque white flash frames and allows transparent or colored overlays', () => {
+  const w = 64;
+  const h = 48;
+  const solidWhite = Buffer.alloc(w * h * 4, 255);
+  assert.equal(isSolidOpaqueWhiteBgra(solidWhite, w, h), true);
+
+  const transparent = Buffer.alloc(w * h * 4, 0);
+  assert.equal(isSolidOpaqueWhiteBgra(transparent, w, h), false);
+
+  const alertCard = Buffer.alloc(w * h * 4, 0);
+  for (let y = 8; y < 40; y += 1) {
+    for (let x = 8; x < 56; x += 1) {
+      const idx = (y * w + x) * 4;
+      alertCard[idx] = 40;
+      alertCard[idx + 1] = 220;
+      alertCard[idx + 2] = 60;
+      alertCard[idx + 3] = 255;
+    }
+  }
+  assert.equal(isSolidOpaqueWhiteBgra(alertCard, w, h), false);
 });

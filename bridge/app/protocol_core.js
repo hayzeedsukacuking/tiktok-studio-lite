@@ -3668,6 +3668,29 @@ function sanitizeBrowserUserAgent(rawUa, appName = '') {
   return ua.replace(/\s{2,}/g, ' ').trim();
 }
 
+// Detects solid opaque white BGRA frames produced during initial Chromium offscreen navigation
+// before transparent background styles take effect, so they never flash white on stream/preview.
+function isSolidOpaqueWhiteBgra(bgra, width, height) {
+  if (!bgra || width <= 0 || height <= 0 || bgra.length < width * height * 4) {
+    return false;
+  }
+  const stepX = Math.max(1, Math.floor(width / 24));
+  const stepY = Math.max(1, Math.floor(height / 24));
+  let sampled = 0;
+  let whiteCount = 0;
+  for (let y = 0; y < height; y += stepY) {
+    const rowOff = y * width * 4;
+    for (let x = 0; x < width; x += stepX) {
+      const idx = rowOff + x * 4;
+      sampled += 1;
+      if (bgra[idx] >= 250 && bgra[idx + 1] >= 250 && bgra[idx + 2] >= 250 && bgra[idx + 3] >= 250) {
+        whiteCount += 1;
+      }
+    }
+  }
+  return sampled > 0 && whiteCount / sampled >= 0.98;
+}
+
 function buildSceneLayerSignature(layer) {
   const normKind = String((layer && layer.kind) || 'monitor').trim().toLowerCase();
   const payload = layer && layer.payload && typeof layer.payload === 'object' ? layer.payload : null;
@@ -3993,6 +4016,7 @@ module.exports = {
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
   sanitizeBrowserUserAgent,
+  isSolidOpaqueWhiteBgra,
   buildSceneLayerSignature,
   BROWSER_FRAME_STALE_MAX_AGE_MS,
   browserFrameArtifactFilenames,

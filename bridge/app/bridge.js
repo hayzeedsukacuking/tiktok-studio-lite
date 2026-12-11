@@ -23,6 +23,7 @@ const {
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
   sanitizeBrowserUserAgent,
+  isSolidOpaqueWhiteBgra,
   buildSceneLayerSignature,
   deleteBrowserFrameFiles,
   cleanupStaleBrowserFrameFiles,
@@ -3015,11 +3016,6 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         win.webContents.setUserAgent(cleanUa);
       }
       win.webContents.setFrameRate(bfps);
-      try {
-        win.webContents.startPainting();
-      } catch (err) {
-        logDebug(`startPainting err=${String(err)}`);
-      }
       win.webContents.setAudioMuted(muted);
       const rec = {
         win,
@@ -3029,6 +3025,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         lastPreviewWriteAt: 0,
         paintInflight: false,
         paintCount: 0,
+        readyToPaint: false,
+        finishedLoadAt: 0,
+        hadNonWhiteFrame: false,
         pendingPng: null,
         lastPng: null,
         flushTimer: null,
@@ -3124,15 +3123,32 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       };
 
       const enqueueImageFrame = (image, tag) => {
-        if (shuttingDown || state.browserWindows.get(clientId) !== rec || !image || image.isEmpty()) {
+        if (
+          shuttingDown ||
+          !rec.readyToPaint ||
+          state.browserWindows.get(clientId) !== rec ||
+          !image ||
+          image.isEmpty()
+        ) {
           return;
         }
         try {
+          const sz = image.getSize();
+          if (
+            !rec.hadNonWhiteFrame &&
+            (rec.finishedLoadAt === 0 || Date.now() - rec.finishedLoadAt < 1200)
+          ) {
+            const bmp = image.toBitmap();
+            if (isSolidOpaqueWhiteBgra(bmp, sz.width, sz.height)) {
+              logDebug(`${tag} skipped initial solid-white flash ${sz.width}x${sz.height}`);
+              return;
+            }
+          }
+          rec.hadNonWhiteFrame = true;
           const png = image.toPNG();
           if (png && png.length > 0) {
             rec.paintCount += 1;
             if (rec.paintCount <= 5 || rec.paintCount % 100 === 0) {
-              const sz = image.getSize();
               logDebug(`${tag} #${rec.paintCount} ${sz.width}x${sz.height} bytes=${png.length}`);
             }
             rec.pendingPng = png;
@@ -3140,6 +3156,18 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           }
         } catch (err) {
           logDebug(`enqueueImageFrame err=${String(err)}`);
+        }
+      };
+
+      const enablePaintingOnceReady = () => {
+        if (rec.readyToPaint || shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
+          return;
+        }
+        rec.readyToPaint = true;
+        try {
+          win.webContents.startPainting();
+        } catch (err) {
+          logDebug(`startPainting err=${String(err)}`);
         }
       };
 
@@ -3160,16 +3188,21 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
             .catch((err) => {
               logDebug(`visibility override err=${String(err)}`);
             });
-          win.webContents
-            .insertCSS('html, body { background: transparent !important; overflow: hidden !important; }')
+          const baseCssPromise = win.webContents
+            .insertCSS(
+              'html, body { background: transparent !important; background-color: transparent !important; overflow: hidden !important; }'
+            )
             .catch((err) => {
               logDebug(`insertCSS err=${String(err)}`);
             });
-          if (customCss) {
-            win.webContents.insertCSS(customCss).catch((err) => {
-              logDebug(`customCss err=${String(err)}`);
-            });
-          }
+          const customCssPromise = customCss
+            ? win.webContents.insertCSS(customCss).catch((err) => {
+                logDebug(`customCss err=${String(err)}`);
+              })
+            : Promise.resolve();
+          Promise.all([baseCssPromise, customCssPromise]).finally(() => {
+            enablePaintingOnceReady();
+          });
         }
       });
       win.webContents.on('did-frame-finish-load', (_e, isMainFrame, frameProcessId, frameRoutingId) => {
@@ -3205,6 +3238,8 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       });
       win.webContents.on('did-finish-load', () => {
         logDebug(`did-finish-load url=${win.webContents.getURL()}`);
+        rec.finishedLoadAt = Date.now();
+        enablePaintingOnceReady();
         if (shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) return;
         win.webContents
           .capturePage()
