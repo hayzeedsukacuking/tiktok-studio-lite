@@ -73,6 +73,7 @@ const {
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
+  sanitizeBrowserUserAgent,
   buildSceneLayerSignature,
   browserFrameArtifactFilenames,
   isManagedBrowserFrameFile,
@@ -2344,4 +2345,29 @@ test('deleteBrowserFrameFiles and cleanupStaleBrowserFrameFiles only delete mana
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('sanitizeBrowserUserAgent removes Electron and app tokens while preserving real Chrome version', () => {
+  const spaced =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TikTok LIVE Studio/1.41.2 Chrome/118.0.5993.159 Electron/27.3.11 Safari/537.36';
+  assert.equal(
+    sanitizeBrowserUserAgent(spaced, 'TikTok LIVE Studio'),
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.5993.159 Safari/537.36'
+  );
+
+  const compact =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TikTokLIVEStudio/1.41.2 Chrome/120.0.6099.291 Electron/28.2.5 Safari/537.36';
+  assert.equal(
+    sanitizeBrowserUserAgent(compact, 'TikTok LIVE Studio'),
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.291 Safari/537.36'
+  );
+
+  const customApp =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 MyCustomApp/2.0.0 Chrome/124.0.0.0 Electron/30.0.1 Safari/537.36';
+  assert.equal(
+    sanitizeBrowserUserAgent(customApp, 'MyCustomApp'),
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36'
+  );
+
+  assert.equal(sanitizeBrowserUserAgent(''), '');
 });

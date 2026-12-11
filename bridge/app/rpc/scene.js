@@ -49,6 +49,14 @@ module.exports = function createSceneRpcHandlers(ctx) {
     waitForActiveVisualTextures,
   } = ctx;
 
+  const warnScene = (stage, err, extra = {}) => {
+    sendEvent('bridge.warn', {
+      stage,
+      ...extra,
+      message: String(err),
+    });
+  };
+
   return {
   'mediasdk.listSources': async () => {
     await initMediaSdk();
@@ -197,7 +205,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
         for (const [cid, entry] of state.visualLayerMap.entries()) {
           if (entry.kind === 'camera' && incomingCameraKeys.has(String(entry.layer?.sourceKey || ''))) {
             clearVisualResyncTimer(entry.visualId);
-            await destroyEntryVisualFilters(entry).catch(() => {});
+            await destroyEntryVisualFilters(entry).catch(() => {
+              // Best-effort cleanup of outgoing camera filters during scene transition.
+            });
             releaseOldCameraIds.push(entry.visualId);
             state.visualRuntimeState.delete(entry.visualId);
           } else {
@@ -208,17 +218,23 @@ module.exports = function createSceneRpcHandlers(ctx) {
           await callMediaSdk('ls_canvas.RemoveLayers', {
             canvasId: oldCanvasId,
             layerIds: releaseOldCameraIds,
-          }).catch(() => {});
+          }).catch(() => {
+            // Best-effort cleanup: outgoing camera layers may already be detached.
+          });
           await callMediaSdk('ls_visual.Remove', {
             visualIds: releaseOldCameraIds,
-          }).catch(() => {});
+          }).catch(() => {
+            // Best-effort cleanup: outgoing camera visuals may already be removed.
+          });
         }
 
         state.activeSceneId = newSceneId;
         state.activeCanvasId = newCanvasId;
         state.activeLayoutMode = layoutMode;
         state.visualLayerMap = new Map();
-        await applyLayoutCanvasViewport(width, height).catch(() => {});
+        await applyLayoutCanvasViewport(width, height).catch((err) =>
+          warnScene('applyLayoutCanvasViewport', err)
+        );
 
         const durMs = Math.max(
           50,
@@ -256,10 +272,14 @@ module.exports = function createSceneRpcHandlers(ctx) {
       await callMediaSdk('ls_canvas.RemoveLayers', {
         canvasId: state.activeCanvasId,
         layerIds: toRemoveVisuals,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort cleanup: removed layers may already be detached from canvas.
+      });
       await callMediaSdk('ls_visual.Remove', {
         visualIds: toRemoveVisuals,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort cleanup: removed visuals may already be destroyed.
+      });
     }
 
     const needsMonitors = desiredLayers.some(
@@ -352,10 +372,14 @@ module.exports = function createSceneRpcHandlers(ctx) {
         await callMediaSdk('ls_canvas.RemoveLayers', {
           canvasId: state.activeCanvasId,
           layerIds: [existing.visualId],
-        }).catch(() => {});
+        }).catch(() => {
+          // Best-effort cleanup before recreating layer after signature change.
+        });
         await callMediaSdk('ls_visual.Remove', {
           visualIds: [existing.visualId],
-        }).catch(() => {});
+        }).catch(() => {
+          // Best-effort cleanup before recreating layer after signature change.
+        });
         destroyBrowserSource(clientId);
         state.visualRuntimeState.delete(existing.visualId);
         state.visualLayerMap.delete(clientId);
@@ -421,7 +445,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
           if (liveRefreshed.matchedLive) {
             existing.windowParam = liveRefreshed.windowParam;
           }
-          await refreshVisualClientCrop(existing, { waitForFrameMs: 0 }).catch(() => {});
+          await refreshVisualClientCrop(existing, { waitForFrameMs: 0 }).catch((err) =>
+            warnScene('refreshVisualClientCrop', err, { visualId: existing.visualId })
+          );
         }
         const uniAttr = buildVisualUniAttrForEntry(existing, layer, width, height, fps);
         orderedVisualIds.push(existing.visualId);
@@ -432,8 +458,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
           .then(() => {
             recordAppliedVisualUniAttr(existing, uniAttr);
           })
-          .catch(() => {});
-        await syncVisualFiltersForEntry(existing, layer.filters).catch(() => {});
+          .catch((err) =>
+            warnScene('setVisualUniAttr', err, { layerId: clientId, visualId: existing.visualId })
+          );
+        await syncVisualFiltersForEntry(existing, layer.filters).catch((err) =>
+          warnScene('syncVisualFilters', err, { layerId: clientId, visualId: existing.visualId })
+        );
       }
     }
 
@@ -448,17 +478,18 @@ module.exports = function createSceneRpcHandlers(ctx) {
           await callMediaSdk('ls_layout.AddVisuals', {
             canvasInfo: layoutCanvasInfo,
             visualIds: newlyAddedVisualIds,
-          }).catch(async () => {
+          }).catch(async (layoutErr) => {
+            warnScene('layoutAddVisuals', layoutErr);
             await callMediaSdk('ls_canvas.AddLayers', {
               canvasId: state.activeCanvasId,
               layerIds: newlyAddedVisualIds,
-            }).catch(() => {});
+            }).catch((err) => warnScene('addCanvasLayers', err));
           });
         } else {
           await callMediaSdk('ls_canvas.AddLayers', {
             canvasId: state.activeCanvasId,
             layerIds: newlyAddedVisualIds,
-          }).catch(() => {});
+          }).catch((err) => warnScene('addCanvasLayers', err));
         }
 
         // Wait briefly for newly added window/game sources to deliver their first frame and
@@ -470,7 +501,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
             added.entry.backend === 'ls_window' ||
             added.entry.backend === 'ls_game';
           if (isWinOrGame) {
-            await refreshVisualClientCrop(added.entry, { waitForFrameMs: 420 }).catch(() => {});
+            await refreshVisualClientCrop(added.entry, { waitForFrameMs: 420 }).catch((err) =>
+              warnScene('refreshVisualClientCrop', err, { visualId: added.visualId })
+            );
           }
           const finalUniAttr = buildVisualUniAttrForEntry(
             added.entry,
@@ -486,9 +519,13 @@ module.exports = function createSceneRpcHandlers(ctx) {
             .then(() => {
               recordAppliedVisualUniAttr(added.entry, finalUniAttr);
             })
-            .catch(() => {});
+            .catch((err) =>
+              warnScene('setVisualUniAttr', err, { layerId: added.clientId, visualId: added.visualId })
+            );
 
-          await syncVisualFiltersForEntry(added.entry, added.entry.layer.filters).catch(() => {});
+          await syncVisualFiltersForEntry(added.entry, added.entry.layer.filters).catch((err) =>
+            warnScene('syncVisualFilters', err, { layerId: added.clientId, visualId: added.visualId })
+          );
 
           if (added.entry.backend === 'ls_game' && added.entry.matchedLive && added.entry.windowParam) {
             scheduleGameHookFallback(added.clientId, added.visualId);
@@ -500,7 +537,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
         await callMediaSdk('ls_layout.ResetOrder', {
           canvasInfo: layoutCanvasInfo,
           visualIds: orderVisualIdsTopToBottom(orderedVisualIds),
-        }).catch(() => {});
+        }).catch((err) => warnScene('resetLayerOrder', err));
       }
     }
 
@@ -508,12 +545,16 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const { newSceneId, layoutMode: switchMode, durMs, outgoing } = pendingSceneSwitchTransition;
       await callMediaSdk('ls_layout.SwitchScene', {
         sceneInfo: { layoutMode: switchMode, sceneId: newSceneId },
-      }).catch(() => {});
-      await applyLayoutCanvasViewport(width, height).catch(() => {});
+      }).catch((err) => warnScene('switchScene', err, { sceneId: newSceneId }));
+      await applyLayoutCanvasViewport(width, height).catch((err) =>
+        warnScene('applyLayoutCanvasViewport', err)
+      );
       const oldCidKey = String(outgoing.canvasId || '');
       if (oldCidKey) {
         const timer = setTimeout(() => {
-          cleanupDeferredTransitionScene(oldCidKey).catch(() => {});
+          cleanupDeferredTransitionScene(oldCidKey).catch(() => {
+            // Best-effort cleanup of expired deferred transition scene.
+          });
         }, durMs + 500);
         state.pendingTransitionCleanups.set(oldCidKey, { ...outgoing, timer });
       }
@@ -551,8 +592,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     for (const [clientAid, entry] of state.audioChannelMap.entries()) {
       if (!desiredAudioIds.has(clientAid)) {
-        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: entry.audioId }).catch(() => {});
-        await callMediaSdk('ls_audio.RemoveAudio', { audioId: entry.audioId }).catch(() => {});
+        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: entry.audioId }).catch(() => {
+          // Best-effort audio teardown: removed channel may already be stopped.
+        });
+        await callMediaSdk('ls_audio.RemoveAudio', { audioId: entry.audioId }).catch(() => {
+          // Best-effort audio teardown: removed channel may already be gone.
+        });
         state.rawAudioPeaks.delete(entry.audioId);
         state.audioChannelMap.delete(clientAid);
       }
@@ -660,10 +705,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
       let existing = state.audioChannelMap.get(clientAid);
       if (!resolved || !devId || !devObj) {
         if (existing) {
-          await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(
-            () => {}
-          );
-          await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {});
+          await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(() => {
+            // Best-effort audio teardown when device becomes unavailable.
+          });
+          await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {
+            // Best-effort audio teardown when device becomes unavailable.
+          });
           state.rawAudioPeaks.delete(existing.audioId);
           state.audioChannelMap.delete(clientAid);
         }
@@ -678,10 +725,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
           existing.kind !== normKind ||
           Boolean(existing.isLyrax) !== wantLyrax)
       ) {
-        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(
-          () => {}
-        );
-        await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {});
+        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(() => {
+          // Best-effort audio teardown before switching device/mode.
+        });
+        await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {
+          // Best-effort audio teardown before switching device/mode.
+        });
         state.rawAudioPeaks.delete(existing.audioId);
         state.audioChannelMap.delete(clientAid);
         existing = null;
@@ -741,14 +790,14 @@ module.exports = function createSceneRpcHandlers(ctx) {
           });
           await callMediaSdk('ls_audio.StartAudioCapture', {
             audioId: createdRes.audioId,
-          }).catch(() => {});
+          }).catch((err) => warnScene('startAudioCapture', err, { audioId: createdRes.audioId }));
           const uniAttrUpdate = actualIsLyrax
             ? { settingParam, ansOption, agcOption, aecOption }
             : { settingParam };
           await callMediaSdk('ls_audio.SetAudioUniAttr', {
             audioId: createdRes.audioId,
             audioUniAttr: uniAttrUpdate,
-          }).catch(() => {});
+          }).catch((err) => warnScene('setAudioUniAttr', err, { audioId: createdRes.audioId }));
         }
       } else {
         existing.lastChannel = ch;
@@ -759,7 +808,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
         await callMediaSdk('ls_audio.SetAudioUniAttr', {
           audioId: existing.audioId,
           audioUniAttr: uniAttrUpdate,
-        }).catch(() => {});
+        }).catch((err) => warnScene('setAudioUniAttr', err, { audioId: existing.audioId }));
       }
     }
 
@@ -841,7 +890,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
         return { applied: true, kind: 'cut' };
       }
       return { applied: true, filterId };
-    } catch {}
+    } catch (err) {
+      warnScene('applySceneTransition', err);
+    }
     return { applied: false };
   },
 
@@ -958,8 +1009,8 @@ module.exports = function createSceneRpcHandlers(ctx) {
   'mediasdk.setPreviewEnabled': async (params) => {
     state.previewEnabled = Boolean(params.enabled);
     if (state.mediaSdkReady) {
-      await ensureHeadlessSharedTextureSurface(state.canvasWidth, state.canvasHeight).catch(
-        () => {}
+      await ensureHeadlessSharedTextureSurface(state.canvasWidth, state.canvasHeight).catch((err) =>
+        warnScene('setPreviewEnabled', err)
       );
     }
     return { previewEnabled: state.previewEnabled };

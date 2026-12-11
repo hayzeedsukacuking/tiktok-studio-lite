@@ -3645,6 +3645,29 @@ function clampBrowserSourceDimensions(rawWidth, rawHeight) {
   return { width, height };
 }
 
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Removes Electron and app-name tokens from the real session User-Agent so the
+// genuine Chromium version is preserved instead of spoofing a hardcoded Chrome version.
+function sanitizeBrowserUserAgent(rawUa, appName = '') {
+  let ua = String(rawUa || '').trim();
+  if (!ua) return '';
+  ua = ua.replace(/\s*Electron\/\S+/gi, '');
+  ua = ua.replace(/\s*TikTok(?:\s*LIVE\s*Studio(?:\s*Lite)?)?\/\S+/gi, '');
+  const trimmedApp = String(appName || '').trim();
+  if (trimmedApp) {
+    const compactApp = trimmedApp.replace(/\s+/g, '');
+    for (const token of new Set([trimmedApp, compactApp])) {
+      if (!token) continue;
+      const re = new RegExp(`\\s*${escapeRegExp(token)}\\/\\S+`, 'gi');
+      ua = ua.replace(re, '');
+    }
+  }
+  return ua.replace(/\s{2,}/g, ' ').trim();
+}
+
 function buildSceneLayerSignature(layer) {
   const normKind = String((layer && layer.kind) || 'monitor').trim().toLowerCase();
   const payload = layer && layer.payload && typeof layer.payload === 'object' ? layer.payload : null;
@@ -3969,6 +3992,7 @@ module.exports = {
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
+  sanitizeBrowserUserAgent,
   buildSceneLayerSignature,
   BROWSER_FRAME_STALE_MAX_AGE_MS,
   browserFrameArtifactFilenames,

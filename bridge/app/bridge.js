@@ -22,6 +22,7 @@ const {
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
+  sanitizeBrowserUserAgent,
   buildSceneLayerSignature,
   deleteBrowserFrameFiles,
   cleanupStaleBrowserFrameFiles,
@@ -84,6 +85,7 @@ const {
 
 const GAME_HOOK_FALLBACK_TIMEOUT_MS = 3000;
 const BROWSER_SOURCE_PARTITION = 'persist:browser-sources';
+const BROWSER_PREVIEW_MIN_INTERVAL_MS = 100; // ~10 fps max disk writes for preview _latest.png
 
 const TIKTOK_STUDIO_AID = 8311;
 const MSSDK_DISPATCH_URL = 'https://mssdk-sg.tiktokv.com/';
@@ -2740,13 +2742,19 @@ function destroyBrowserSource(clientId, options = {}) {
       clearTimeout(rec.flushTimer);
       rec.flushTimer = null;
     }
+    if (rec.previewTimer) {
+      clearTimeout(rec.previewTimer);
+      rec.previewTimer = null;
+    }
     rec.pendingPng = null;
     rec.lastPng = null;
     try {
       if (rec.win && !rec.win.isDestroyed()) {
         rec.win.destroy();
       }
-    } catch {}
+    } catch {
+      // Best-effort cleanup: window may already be tearing down.
+    }
   }
   if (deleteFiles) {
     const frameDir = path.join(userDataDir, 'browser_frames');
@@ -2933,14 +2941,18 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
               fs.writeFileSync(debugLogPath, trimmed);
             }
           }
-        } catch {}
+        } catch {
+          // Best-effort diagnostic logging; ignore I/O errors to avoid cascading failures.
+        }
       };
       try {
         fs.writeFileSync(
           debugLogPath,
           `[${new Date().toISOString()}] init url=${validUrl} size=${bw}x${bh}@${bfps} partition=${BROWSER_SOURCE_PARTITION}\n`
         );
-      } catch {}
+      } catch {
+        // Best-effort debug log initialization.
+      }
 
       const win = new BrowserWindow({
         width: bw,
@@ -2976,28 +2988,72 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         if (code === -3) return;
         logDebug(`did-fail-provisional-load code=${code} desc=${desc} url=${failedUrl}`);
       });
-      win.webContents.setUserAgent(
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-      );
+      const rawSessionUa =
+        (win.webContents.session && win.webContents.session.getUserAgent()) ||
+        win.webContents.getUserAgent() ||
+        '';
+      const cleanUa = sanitizeBrowserUserAgent(rawSessionUa, app.getName());
+      if (cleanUa) {
+        win.webContents.setUserAgent(cleanUa);
+      }
       win.webContents.setFrameRate(bfps);
       try {
         win.webContents.startPainting();
-      } catch {}
+      } catch (err) {
+        logDebug(`startPainting err=${String(err)}`);
+      }
       win.webContents.setAudioMuted(muted);
       const rec = {
         win,
         visualId,
         slot: 1,
         lastPaintAt: 0,
+        lastPreviewWriteAt: 0,
         paintInflight: false,
         paintCount: 0,
         pendingPng: null,
         lastPng: null,
         flushTimer: null,
+        previewTimer: null,
         captureTimer: null,
         url: validUrl,
       };
       state.browserWindows.set(clientId, rec);
+
+      const writePreviewLatest = (pngBuf) => {
+        if (!pngBuf || pngBuf.length === 0 || shuttingDown || state.browserWindows.get(clientId) !== rec) {
+          return;
+        }
+        const tmpLatest = `${latestPath}.tmp`;
+        try {
+          fs.writeFileSync(tmpLatest, pngBuf);
+          fs.renameSync(tmpLatest, latestPath);
+          rec.lastPreviewWriteAt = Date.now();
+        } catch (err) {
+          logDebug(`preview write err=${String(err)}`);
+        }
+      };
+
+      const schedulePreviewWrite = (pngBuf) => {
+        const now = Date.now();
+        const elapsed = now - rec.lastPreviewWriteAt;
+        if (elapsed >= BROWSER_PREVIEW_MIN_INTERVAL_MS) {
+          if (rec.previewTimer) {
+            clearTimeout(rec.previewTimer);
+            rec.previewTimer = null;
+          }
+          writePreviewLatest(pngBuf);
+          return;
+        }
+        if (!rec.previewTimer) {
+          rec.previewTimer = setTimeout(() => {
+            rec.previewTimer = null;
+            if (rec.lastPng && state.browserWindows.get(clientId) === rec) {
+              writePreviewLatest(rec.lastPng);
+            }
+          }, BROWSER_PREVIEW_MIN_INTERVAL_MS - elapsed);
+        }
+      };
 
       const minIntervalMs = Math.max(33, Math.floor(1000 / bfps));
       const flushPng = () => {
@@ -3027,11 +3083,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           const targetPath = rec.slot === 0 ? slot0 : slot1;
           rec.slot = rec.slot === 0 ? 1 : 0;
           fs.writeFileSync(targetPath, png);
-          const tmpLatest = `${latestPath}.tmp`;
-          try {
-            fs.writeFileSync(tmpLatest, png);
-            fs.renameSync(tmpLatest, latestPath);
-          } catch {}
+          schedulePreviewWrite(png);
           callMediaSdk('ls_image.SetFile', {
             visualId: rec.visualId,
             path: targetPath,
@@ -3046,7 +3098,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
               }
             });
           return;
-        } catch {}
+        } catch (err) {
+          logDebug(`flushPng err=${String(err)}`);
+        }
         rec.paintInflight = false;
       };
 
@@ -3065,7 +3119,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
             rec.pendingPng = png;
             flushPng();
           }
-        } catch {}
+        } catch (err) {
+          logDebug(`enqueueImageFrame err=${String(err)}`);
+        }
       };
 
       win.webContents.on('dom-ready', () => {
@@ -3087,9 +3143,13 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
             });
           win.webContents
             .insertCSS('html, body { background: transparent !important; overflow: hidden !important; }')
-            .catch(() => {});
+            .catch((err) => {
+              logDebug(`insertCSS err=${String(err)}`);
+            });
           if (customCss) {
-            win.webContents.insertCSS(customCss).catch(() => {});
+            win.webContents.insertCSS(customCss).catch((err) => {
+              logDebug(`customCss err=${String(err)}`);
+            });
           }
         }
       });
