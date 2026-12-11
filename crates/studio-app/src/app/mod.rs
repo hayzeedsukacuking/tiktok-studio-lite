@@ -12,13 +12,13 @@ use crate::obs_model::{
     apply_drag_step, apply_runtime_layer_resize, apply_synced_layer_sizes, boost_use_blocker,
     build_create_room_params, canvas_to_screen_rect, compute_runtime_cadence,
     compute_transition_composite, compute_zoomed_stage_rect, decode_base64_bytes,
-    default_initial_audio_channels, display_slot_to_layer_index, duplicate_layer,
-    effective_preview_target_size, egui_key_to_token, filter_game_tags, flatten_scene_layers,
-    format_boost_duration, format_boost_expiry, format_compact_count, go_live_blocker,
-    handle_positions, hit_test_handles, is_live_stream_genuinely_stressed, layer_display_name,
-    linear_gain_to_db_label, link_health, match_game_tag, maybe_build_auto_app_audio,
-    migrate_audio_defaults, move_item, nudge_layer, parse_boost_cards, parse_game_tags,
-    parse_hardware_catalog, parse_json_i64, parse_json_id, parse_synced_layers,
+    default_initial_audio_channels, detect_alert_sound_kind, display_slot_to_layer_index,
+    duplicate_layer, effective_preview_target_size, egui_key_to_token, filter_game_tags,
+    flatten_scene_layers, format_boost_duration, format_boost_expiry, format_compact_count,
+    go_live_blocker, handle_positions, hit_test_handles, is_live_stream_genuinely_stressed,
+    layer_display_name, linear_gain_to_db_label, link_health, match_game_tag,
+    maybe_build_auto_app_audio, migrate_audio_defaults, move_item, nudge_layer, parse_boost_cards,
+    parse_game_tags, parse_hardware_catalog, parse_json_i64, parse_json_id, parse_synced_layers,
     resolve_audio_channel_device_label,
 };
 use crate::obs_widgets::{
@@ -32,8 +32,8 @@ use crate::win_preview::{
     augment_catalog_with_win32_windows, compose_local_obs_preview,
     decode_avatar_bytes_to_color_image, decode_image_bytes_to_color_image,
     disable_current_process_eco_qos, load_image_file_to_color_image, load_official_tiktok_icon,
-    optimize_media_child_processes, preview_frame_fingerprint, set_current_thread_below_normal,
-    trim_process_working_set,
+    optimize_media_child_processes, play_live_alert_sound, preview_frame_fingerprint,
+    set_current_thread_below_normal, trim_process_working_set,
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Margin, Pos2, Rect,

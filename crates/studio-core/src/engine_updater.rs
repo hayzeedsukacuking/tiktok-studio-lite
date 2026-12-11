@@ -55,7 +55,12 @@ const EXCLUDED_MEDIASDK_PLUGINS: &[&str] = &[
 
 /// Non-executable static assets omitted from TikTok's own `md5.json` in v1.41.2.
 /// Every other extracted file MUST be present in `md5.json` and pass MD5 verification.
-const MD5_ALLOWLIST_MISSING: &[&str] = &["locales/en-us.pak", "resources/app/assets/icon.ico"];
+const MD5_ALLOWLIST_MISSING: &[&str] = &[
+    "locales/en-us.pak",
+    "resources/app/assets/icon.ico",
+    "resources/app/static/sound/coins.wav",
+    "resources/app/static/sound/ding.wav",
+];
 
 /// Upper bound on a single decompressed NSIS file (512 MiB) to guard against corrupt streams.
 const MAX_NSIS_INFLATED_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -307,7 +312,11 @@ pub fn classify_engine_file(rel_slash: &str) -> Option<bool> {
         return Some(false);
     }
 
-    if low == "locales/en-us.pak" || low == "resources/app/assets/icon.ico" {
+    if low == "locales/en-us.pak"
+        || low == "resources/app/assets/icon.ico"
+        || low == "resources/app/static/sound/coins.wav"
+        || low == "resources/app/static/sound/ding.wav"
+    {
         return Some(false);
     }
     if low == "resources/app/electron/main-bundle.js" {

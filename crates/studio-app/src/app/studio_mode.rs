@@ -920,6 +920,26 @@ impl StudioLiteApp {
                     self.profile.record_output_dir = folder;
                     self.save_profile();
                 }
+                WorkerMsg::AlertSoundPicked { kind, path } => {
+                    match kind {
+                        LiveFeedKind::Follow => {
+                            self.profile.live_feed_settings.custom_sound_follow = path;
+                        }
+                        LiveFeedKind::Gift => {
+                            self.profile.live_feed_settings.custom_sound_gift = path;
+                        }
+                        LiveFeedKind::Share => {
+                            self.profile.live_feed_settings.custom_sound_share = path;
+                        }
+                        _ => {}
+                    }
+                    self.save_profile();
+                    play_live_alert_sound(
+                        kind,
+                        &self.project_root,
+                        &self.profile.live_feed_settings,
+                    );
+                }
                 WorkerMsg::RecordingStarted {
                     stream_id,
                     output_path,
@@ -1261,7 +1281,23 @@ impl StudioLiteApp {
                     }
                 } else if evt == "im.events" {
                     let host_uid = self.uid.clone();
-                    let _ = self.live_feed.ingest_im_events(&data, &host_uid);
+                    let added = self.live_feed.ingest_im_events(&data, &host_uid);
+                    if added > 0
+                        && let Some(alert_kind) =
+                            detect_alert_sound_kind(&data, &self.profile.live_feed_settings)
+                    {
+                        let can_play = self
+                            .last_alert_sound_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+                        if can_play {
+                            self.last_alert_sound_at = Some(Instant::now());
+                            play_live_alert_sound(
+                                alert_kind,
+                                &self.project_root,
+                                &self.profile.live_feed_settings,
+                            );
+                        }
+                    }
                 } else if evt == "im.status" {
                     let st = data["state"].as_str().unwrap_or("");
                     self.live_feed.connected = st == "connected";

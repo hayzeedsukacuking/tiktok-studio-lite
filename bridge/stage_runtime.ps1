@@ -234,6 +234,15 @@ if (Test-Path $IconSrc) {
     New-Item -ItemType Directory -Force -Path $AssetsDst | Out-Null
     Copy-Item -Path $IconSrc -Destination (Join-Path $AssetsDst "icon.ico") -Force
 }
+$SoundSrcDir = Join-Path $SourceDir "resources\app\static\sound"
+$SoundDstDir = Join-Path $AppDst "static\sound"
+foreach ($snd in @("coins.wav", "ding.wav")) {
+    $sp = Join-Path $SoundSrcDir $snd
+    if (Test-Path $sp) {
+        New-Item -ItemType Directory -Force -Path $SoundDstDir | Out-Null
+        Copy-Item -Path $sp -Destination (Join-Path $SoundDstDir $snd) -Force
+    }
+}
 
 # Extract MediaSDK Protobuf schema dynamically from the detected version's main-bundle.js
 $ProtoDir = Join-Path $ProjectRoot "bridge\proto"

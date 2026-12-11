@@ -1913,6 +1913,190 @@ pub fn compose_local_obs_preview(
     })
 }
 
+/// Synthesizes a short 16-bit mono PCM WAV chime in memory as a fallback when TikTok OG's
+/// default `coins.wav` / `ding.wav` is not yet present in `.runtime/resources/app/static/sound/`.
+fn synthesize_fallback_alert_wav(kind: crate::obs_model::LiveFeedKind) -> Vec<u8> {
+    let sample_rate: u32 = 22_050;
+    let notes: &[(f32, f32)] = match kind {
+        crate::obs_model::LiveFeedKind::Gift => &[(987.77, 0.09), (1318.51, 0.16)], // B5 -> E6 coin chime
+        crate::obs_model::LiveFeedKind::Follow => &[(880.0, 0.14)], // A5 bright ding
+        crate::obs_model::LiveFeedKind::Share => &[(783.99, 0.08), (1046.5, 0.12)], // G5 -> C6 ping
+        _ => &[(880.0, 0.12)],
+    };
+    let mut samples: Vec<i16> = Vec::new();
+    for &(freq, dur_s) in notes {
+        let count = ((sample_rate as f32) * dur_s) as usize;
+        for i in 0..count {
+            let t = (i as f32) / (sample_rate as f32);
+            let env = (1.0 - (i as f32) / (count.max(1) as f32)).powf(1.6);
+            let wave = (2.0 * std::f32::consts::PI * freq * t).sin();
+            let sample = (wave * env * 0.28 * i16::MAX as f32) as i16;
+            samples.push(sample);
+        }
+    }
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    wav
+}
+
+/// Resolves the audio file to play for a Live Feed alert (`Follow`, `Gift`, `Share`):
+/// 1. User's custom imported audio file (if configured and exists on disk).
+/// 2. TikTok OG's default sound in `.runtime/resources/app/static/sound/{coins.wav,ding.wav}`.
+pub fn resolve_live_alert_sound_path(
+    kind: crate::obs_model::LiveFeedKind,
+    project_root: &Path,
+    settings: &crate::obs_model::LiveFeedSettings,
+) -> Option<PathBuf> {
+    let custom = settings.custom_sound_for(kind);
+    if !custom.is_empty() {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let default_name = match kind {
+        crate::obs_model::LiveFeedKind::Gift => "coins.wav",
+        crate::obs_model::LiveFeedKind::Follow | crate::obs_model::LiveFeedKind::Share => {
+            "ding.wav"
+        }
+        _ => return None,
+    };
+    let og_path = project_root
+        .join(".runtime")
+        .join("resources")
+        .join("app")
+        .join("static")
+        .join("sound")
+        .join(default_name);
+    if og_path.is_file() {
+        Some(og_path)
+    } else {
+        None
+    }
+}
+
+/// Plays a non-blocking alert sound for Follow, Gift, or Share on a background thread.
+/// Uses TikTok OG's default `coins.wav`/`ding.wav` (or synthesized chime fallback) unless the
+/// user imported a custom `.wav`/`.mp3`/`.m4a`/`.wma` file.
+pub fn play_live_alert_sound(
+    kind: crate::obs_model::LiveFeedKind,
+    project_root: &Path,
+    settings: &crate::obs_model::LiveFeedSettings,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn PlaySoundW(
+                psz_sound: *const u16,
+                hmod: *mut std::ffi::c_void,
+                fdw_sound: u32,
+            ) -> i32;
+            fn mciSendStringW(
+                lpsz_command: *const u16,
+                lpsz_return_string: *mut u16,
+                cch_return: u32,
+                hwnd_callback: *mut std::ffi::c_void,
+            ) -> u32;
+        }
+        const SND_SYNC: u32 = 0x0000;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_MEMORY: u32 = 0x0004;
+        const SND_FILENAME: u32 = 0x0002_0000;
+
+        let path_opt = resolve_live_alert_sound_path(kind, project_root, settings);
+        std::thread::spawn(move || {
+            let to_wide = |s: &str| -> Vec<u16> {
+                std::ffi::OsStr::new(s)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            };
+            if let Some(path) = path_opt {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "wav" {
+                    let w = to_wide(&path.to_string_lossy());
+                    unsafe {
+                        let _ = PlaySoundW(
+                            w.as_ptr(),
+                            std::ptr::null_mut(),
+                            SND_FILENAME | SND_SYNC | SND_NODEFAULT,
+                        );
+                    }
+                    return;
+                }
+                // Custom MP3 / M4A / WMA via Win32 MCI (cleanly closed after playback)
+                let alias = format!(
+                    "ttl_alert_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() % 100_000)
+                );
+                let p_str = path.to_string_lossy().replace('"', "");
+                let open_cmd = to_wide(&format!("open \"{p_str}\" alias {alias}"));
+                let play_cmd = to_wide(&format!("play {alias} wait"));
+                let close_cmd = to_wide(&format!("close {alias}"));
+                unsafe {
+                    if mciSendStringW(
+                        open_cmd.as_ptr(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    ) == 0
+                    {
+                        let _ = mciSendStringW(
+                            play_cmd.as_ptr(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                        );
+                        let _ = mciSendStringW(
+                            close_cmd.as_ptr(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                        );
+                        return;
+                    }
+                }
+            }
+            let wav = synthesize_fallback_alert_wav(kind);
+            unsafe {
+                let _ = PlaySoundW(
+                    wav.as_ptr().cast::<u16>(),
+                    std::ptr::null_mut(),
+                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                );
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (kind, project_root, settings);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -232,6 +232,7 @@ pub(super) struct LiveFeedCardPalette {
     ribbon_tail: Color32,
     frame_outer: Color32,
     frame_corner_dark: Color32,
+    #[allow(dead_code)]
     ornament: Color32,
     avatar_bg: Color32,
     avatar_fg: Color32,
@@ -342,19 +343,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
     }
 }
 
-pub(super) fn paint_rotated_diamond(painter: &egui::Painter, center: Pos2, r: f32, fill: Color32) {
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(center.x, center.y - r),
-            Pos2::new(center.x + r, center.y),
-            Pos2::new(center.x, center.y + r),
-            Pos2::new(center.x - r, center.y),
-        ],
-        fill,
-        Stroke::NONE,
-    ));
-}
-
 pub(super) fn paint_faceted_gold_diamond(painter: &egui::Painter, center: Pos2, r: f32) {
     painter.add(egui::Shape::convex_polygon(
         vec![
@@ -452,26 +440,21 @@ pub(super) fn paint_faceted_gem_heart(painter: &egui::Painter, center: Pos2, r: 
 pub(super) fn paint_tactical_avatar_frame(
     painter: &egui::Painter,
     av_rect: Rect,
-    pin_top_y: f32,
+    _pin_top_y: f32,
     pal: &LiveFeedCardPalette,
     monogram: &str,
     avatar_tex: Option<&TextureHandle>,
 ) {
-    // Vertical antenna pin + tiny anchor dot directly above the avatar box
-    let cx = av_rect.center().x;
-    let pin_bot_y = av_rect.min.y - 3.0;
-    if pin_bot_y > pin_top_y + 2.0 {
-        painter.line_segment(
-            [Pos2::new(cx, pin_top_y), Pos2::new(cx, pin_bot_y)],
-            Stroke::new(1.2_f32, pal.frame_outer),
-        );
-        painter.circle_filled(Pos2::new(cx, pin_bot_y), 1.7, pal.ornament);
-    }
+    // Snap avatar box to integer coordinates so borders & monogram glyphs never shimmer on scroll
+    let av_rect = Rect::from_min_size(
+        Pos2::new(av_rect.min.x.round(), av_rect.min.y.round()),
+        Vec2::new(av_rect.width().round(), av_rect.height().round()),
+    );
 
-    // 4 L-shaped tactical corner brackets framing the avatar square
-    let b = av_rect.expand(2.8);
-    let arm = 6.5_f32;
-    let bs = Stroke::new(1.9_f32, pal.frame_outer);
+    // 4 clean L-shaped corner brackets framing the avatar square
+    let b = av_rect.expand(3.0);
+    let arm = 6.0_f32;
+    let bs = Stroke::new(2.0_f32, pal.frame_outer);
     // Top-left
     painter.line_segment([b.min, Pos2::new(b.min.x + arm, b.min.y)], bs);
     painter.line_segment([b.min, Pos2::new(b.min.x, b.min.y + arm)], bs);
@@ -487,18 +470,20 @@ pub(super) fn paint_tactical_avatar_frame(
     painter.line_segment([b.max, Pos2::new(b.max.x - arm, b.max.y)], bs);
     painter.line_segment([b.max, Pos2::new(b.max.x, b.max.y - arm)], bs);
 
-    // Metallic gold outer bezel + real TikTok profile photo (or monogram fallback while loading)
+    // Metallic gold outer bezel + real TikTok profile photo (or clean centered monogram fallback)
+    let inner_clip = av_rect.shrink(2.0);
     painter.rect_filled(av_rect, CornerRadius::ZERO, pal.avatar_bg);
     if let Some(tex) = avatar_tex {
         painter.image(
             tex.id(),
-            av_rect.shrink(2.2),
+            inner_clip,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
     } else {
-        painter.text(
-            av_rect.center(),
+        let av_painter = painter.with_clip_rect(inner_clip);
+        av_painter.text(
+            Pos2::new(av_rect.center().x.round(), av_rect.center().y.round()),
             egui::Align2::CENTER_CENTER,
             monogram,
             FontId::proportional(13.0),
@@ -508,11 +493,11 @@ pub(super) fn paint_tactical_avatar_frame(
     painter.rect_stroke(
         av_rect,
         CornerRadius::ZERO,
-        Stroke::new(1.7_f32, Color32::from_rgb(206, 166, 56)),
+        Stroke::new(2.0_f32, Color32::from_rgb(206, 166, 56)),
         StrokeKind::Inside,
     );
     painter.rect_stroke(
-        av_rect.shrink(1.7),
+        inner_clip,
         CornerRadius::ZERO,
         Stroke::new(1.0_f32, Color32::from_rgb(12, 15, 22)),
         StrokeKind::Inside,
@@ -561,11 +546,6 @@ pub(super) fn paint_live_feed_row(
     } else {
         Color32::from_rgb(148, 124, 82)
     };
-    let side_break_col = if light_cards {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(36, 43, 56)
-    };
 
     let body_text = match item.kind {
         LiveFeedKind::Gift => {
@@ -612,12 +592,14 @@ pub(super) fn paint_live_feed_row(
     let av_x = full_rect.min.x + 4.0;
     let av_y = full_rect.min.y + 9.0;
     let av_rect = Rect::from_min_size(Pos2::new(av_x, av_y), Vec2::splat(av_size));
+    // Prefer first ASCII alphanumeric char so emoji/symbol usernames never render tofu glyphs
     let monogram = item
         .username
         .chars()
-        .next()
+        .find(|c| c.is_ascii_alphanumeric())
+        .or_else(|| item.username.chars().find(|c| c.is_alphanumeric()))
         .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string());
+        .unwrap_or_else(|| "U".to_string());
     paint_tactical_avatar_frame(
         painter,
         av_rect,
@@ -663,53 +645,13 @@ pub(super) fn paint_live_feed_row(
     );
 
     // Inner champagne-gold hairline rectangle
-    let inner_rect = body_rect.shrink(5.2);
+    let inner_rect = body_rect.shrink(5.0);
     painter.rect_stroke(
         inner_rect,
         CornerRadius::ZERO,
-        Stroke::new(0.9_f32, inner_gold),
+        Stroke::new(1.0_f32, inner_gold),
         StrokeKind::Inside,
     );
-
-    // 4 inner corner rotated diamonds
-    let d_off = 3.2_f32;
-    paint_rotated_diamond(
-        painter,
-        Pos2::new(inner_rect.max.x - d_off, inner_rect.min.y + d_off),
-        2.5,
-        pal.ornament,
-    );
-    paint_rotated_diamond(
-        painter,
-        Pos2::new(inner_rect.min.x + d_off, inner_rect.max.y - d_off),
-        2.5,
-        pal.ornament,
-    );
-    paint_rotated_diamond(
-        painter,
-        Pos2::new(inner_rect.max.x - d_off, inner_rect.max.y - d_off),
-        2.5,
-        pal.ornament,
-    );
-
-    // Left & right midpoint tick breaks + accent dots
-    let mid_y = body_rect.center().y + 2.0;
-    painter.line_segment(
-        [
-            Pos2::new(body_rect.min.x + 1.5, mid_y),
-            Pos2::new(inner_rect.min.x + 1.5, mid_y),
-        ],
-        Stroke::new(1.5_f32, side_break_col),
-    );
-    painter.circle_filled(Pos2::new(inner_rect.min.x + 3.2, mid_y), 1.6, pal.ornament);
-    painter.line_segment(
-        [
-            Pos2::new(inner_rect.max.x - 1.5, mid_y),
-            Pos2::new(body_rect.max.x - 1.5, mid_y),
-        ],
-        Stroke::new(1.5_f32, side_break_col),
-    );
-    painter.circle_filled(Pos2::new(inner_rect.max.x - 3.2, mid_y), 1.6, pal.ornament);
 
     // 3. Wrapped message body text
     painter.galley(
@@ -3570,6 +3512,8 @@ impl StudioLiteApp {
                 gear_btn_rect.max.y + 6.0,
             );
             let mut close_pop = false;
+            let mut pick_sound_kind: Option<LiveFeedKind> = None;
+            let mut test_sound_kind: Option<LiveFeedKind> = None;
             let has_items = !self.live_feed.items.is_empty();
             let area_resp = egui::Area::new(Id::new("live_feed_settings_popover"))
                 .order(egui::Order::Foreground)
@@ -3727,6 +3671,90 @@ impl StudioLiteApp {
                                 .changed();
 
                             ui.separator();
+                            settings_changed |= ui
+                                .checkbox(
+                                    &mut self.profile.live_feed_settings.sound_enabled,
+                                    RichText::new("Alert Sounds (Follow / Gift / Share)")
+                                        .size(11.0)
+                                        .strong(),
+                                )
+                                .changed();
+                            if self.profile.live_feed_settings.sound_enabled {
+                                for (kind, label) in [
+                                    (LiveFeedKind::Follow, "Follow"),
+                                    (LiveFeedKind::Gift, "Gift"),
+                                    (LiveFeedKind::Share, "Share"),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let enabled_ref = match kind {
+                                            LiveFeedKind::Follow => {
+                                                &mut self.profile.live_feed_settings.sound_follow
+                                            }
+                                            LiveFeedKind::Gift => {
+                                                &mut self.profile.live_feed_settings.sound_gift
+                                            }
+                                            _ => &mut self.profile.live_feed_settings.sound_share,
+                                        };
+                                        settings_changed |=
+                                            ui.checkbox(enabled_ref, label).changed();
+                                        let has_custom = !self
+                                            .profile
+                                            .live_feed_settings
+                                            .custom_sound_for(kind)
+                                            .is_empty();
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if has_custom && ui.small_button("Reset").clicked()
+                                                {
+                                                    match kind {
+                                                        LiveFeedKind::Follow => {
+                                                            self.profile
+                                                                .live_feed_settings
+                                                                .custom_sound_follow
+                                                                .clear();
+                                                        }
+                                                        LiveFeedKind::Gift => {
+                                                            self.profile
+                                                                .live_feed_settings
+                                                                .custom_sound_gift
+                                                                .clear();
+                                                        }
+                                                        _ => {
+                                                            self.profile
+                                                                .live_feed_settings
+                                                                .custom_sound_share
+                                                                .clear();
+                                                        }
+                                                    }
+                                                    settings_changed = true;
+                                                }
+                                                if ui
+                                                    .small_button(if has_custom {
+                                                        "Custom"
+                                                    } else {
+                                                        "Import"
+                                                    })
+                                                    .on_hover_text("Import custom .wav/.mp3 sound")
+                                                    .clicked()
+                                                {
+                                                    pick_sound_kind = Some(kind);
+                                                }
+                                                if ui
+                                                    .small_button("Test")
+                                                    .on_hover_text("Preview alert sound")
+                                                    .clicked()
+                                                {
+                                                    test_sound_kind = Some(kind);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+
+                            ui.separator();
                             let clear_btn = egui::Button::new(
                                 RichText::new("Clear Feed").size(11.0).color(if has_items {
                                     Color32::from_rgb(254, 202, 202)
@@ -3759,6 +3787,12 @@ impl StudioLiteApp {
                 && !gear_btn_rect.contains(pos)
             {
                 close_pop = true;
+            }
+            if let Some(kind) = test_sound_kind {
+                play_live_alert_sound(kind, &self.project_root, &self.profile.live_feed_settings);
+            }
+            if let Some(kind) = pick_sound_kind {
+                self.spawn_native_sound_picker(kind);
             }
             if close_pop {
                 self.live_feed_settings_open = false;

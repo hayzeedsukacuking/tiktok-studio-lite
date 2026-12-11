@@ -70,6 +70,7 @@ const {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  orderVisualIdsTopToBottom,
 } = require('../app/protocol_core.js');
 const {
   extractMediasdkProto,
@@ -2157,4 +2158,11 @@ test('validateBrowserSourceUrl accepts http/https overlay links and rejects unsa
   assert.equal(validateBrowserSourceUrl('file:///C:/Windows/win.ini'), null);
   assert.equal(validateBrowserSourceUrl('javascript:alert(1)'), null);
   assert.equal(validateBrowserSourceUrl(''), null);
+});
+
+test('orderVisualIdsTopToBottom reverses bottom-to-top OBS layers for MediaSDK ResetOrder', () => {
+  const bottomToTop = ['game_capture_bottom', 'display_capture_top'];
+  const topToBottom = orderVisualIdsTopToBottom(bottomToTop);
+  assert.deepEqual(topToBottom, ['display_capture_top', 'game_capture_bottom']);
+  assert.deepEqual(bottomToTop, ['game_capture_bottom', 'display_capture_top']);
 });

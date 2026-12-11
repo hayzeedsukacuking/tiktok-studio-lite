@@ -3629,6 +3629,14 @@ function validateBrowserSourceUrl(raw) {
   }
 }
 
+// OBS / studio-app stores scene layers bottom-to-top (`layers[len-1]` is the top row in Sources
+// and renders on top). MediaSDK `ls_layout.ResetOrder` expects front-to-back (`visualIds[0]`
+// renders on top), so we reverse before sending.
+function orderVisualIdsTopToBottom(bottomToTopIds) {
+  if (!Array.isArray(bottomToTopIds)) return [];
+  return [...bottomToTopIds].reverse();
+}
+
 module.exports = {
   BLOAT_EXCLUSIONS,
   PROTO_TO_OBJECT_OPTS,
@@ -3707,4 +3715,5 @@ module.exports = {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  orderVisualIdsTopToBottom,
 };

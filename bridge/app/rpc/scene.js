@@ -31,6 +31,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     nativeImage,
     normalizeAecOption,
     normalizeAudioOptions,
+    orderVisualIdsTopToBottom,
     path,
     recordAppliedVisualUniAttr,
     refreshVisualClientCrop,
@@ -508,7 +509,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
       if (orderedVisualIds.length > 1 && state.usingLayoutScene) {
         await callMediaSdk('ls_layout.ResetOrder', {
           canvasInfo: layoutCanvasInfo,
-          visualIds: orderedVisualIds,
+          visualIds: orderVisualIdsTopToBottom(orderedVisualIds),
         }).catch(() => {});
       }
     }

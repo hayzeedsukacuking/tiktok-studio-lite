@@ -143,6 +143,10 @@ pub(super) enum WorkerMsg {
         path: String,
     },
     RecordFolderPicked(String),
+    AlertSoundPicked {
+        kind: LiveFeedKind,
+        path: String,
+    },
     RecordingStarted {
         stream_id: String,
         output_path: String,
@@ -914,6 +918,7 @@ pub struct StudioLiteApp {
     pub(super) live_feed_settings_open: bool,
     pub(super) live_feed_popped_out: bool,
     pub(super) live_feed_always_on_top: bool,
+    pub(super) last_alert_sound_at: Option<Instant>,
     pub(super) live_chat_draft: String,
     pub(super) live_chat_sending: bool,
     pub(super) avatar_worker_tx: mpsc::SyncSender<(Arc<BridgeClient>, String, Vec<String>)>,
@@ -1179,6 +1184,7 @@ impl StudioLiteApp {
             live_feed_settings_open: auto_open_live_feed_gear,
             live_feed_popped_out: false,
             live_feed_always_on_top: false,
+            last_alert_sound_at: None,
             live_chat_draft: String::new(),
             live_chat_sending: false,
             avatar_worker_tx,
@@ -2541,6 +2547,24 @@ impl StudioLiteApp {
                         for_edit_layer_id,
                         path: picked,
                     });
+                }
+            }
+        });
+    }
+
+    pub(super) fn spawn_native_sound_picker(&self, kind: LiveFeedKind) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Audio (*.wav;*.mp3;*.m4a;*.wma)|*.wav;*.mp3;*.m4a;*.wma'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::AlertSoundPicked { kind, path: picked });
                 }
             }
         });

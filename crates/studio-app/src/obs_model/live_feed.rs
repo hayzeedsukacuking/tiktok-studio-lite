@@ -76,6 +76,20 @@ pub struct LiveFeedSettings {
     pub show_likes: bool,
     #[serde(default = "default_true")]
     pub show_joins: bool,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sound_follow: bool,
+    #[serde(default = "default_true")]
+    pub sound_gift: bool,
+    #[serde(default = "default_true")]
+    pub sound_share: bool,
+    #[serde(default)]
+    pub custom_sound_follow: String,
+    #[serde(default)]
+    pub custom_sound_gift: String,
+    #[serde(default)]
+    pub custom_sound_share: String,
 }
 
 impl Default for LiveFeedSettings {
@@ -89,11 +103,39 @@ impl Default for LiveFeedSettings {
             show_follows_shares: true,
             show_likes: true,
             show_joins: true,
+            sound_enabled: true,
+            sound_follow: true,
+            sound_gift: true,
+            sound_share: true,
+            custom_sound_follow: String::new(),
+            custom_sound_gift: String::new(),
+            custom_sound_share: String::new(),
         }
     }
 }
 
 impl LiveFeedSettings {
+    pub fn sound_enabled_for(&self, kind: LiveFeedKind) -> bool {
+        if !self.sound_enabled {
+            return false;
+        }
+        match kind {
+            LiveFeedKind::Follow => self.sound_follow,
+            LiveFeedKind::Gift => self.sound_gift,
+            LiveFeedKind::Share => self.sound_share,
+            _ => false,
+        }
+    }
+
+    pub fn custom_sound_for(&self, kind: LiveFeedKind) -> &str {
+        match kind {
+            LiveFeedKind::Follow => self.custom_sound_follow.trim(),
+            LiveFeedKind::Gift => self.custom_sound_gift.trim(),
+            LiveFeedKind::Share => self.custom_sound_share.trim(),
+            _ => "",
+        }
+    }
+
     pub fn matches(&self, kind: LiveFeedKind) -> bool {
         if !self.filter.matches(kind) {
             return false;
@@ -602,6 +644,35 @@ impl LiveFeedState {
         });
         let _ = self.ingest_im_events(&sample, "");
         self.push_host_chat("hayyzeed", "", "Makasih gift & follow-nya guys!");
+    }
+}
+
+pub fn detect_alert_sound_kind(
+    im_data: &Value,
+    settings: &LiveFeedSettings,
+) -> Option<LiveFeedKind> {
+    if !settings.sound_enabled {
+        return None;
+    }
+    let events = im_data.get("events").and_then(Value::as_array)?;
+    let mut found_follow = false;
+    let mut found_share = false;
+    for ev in events {
+        match ev.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "gift" if settings.sound_enabled_for(LiveFeedKind::Gift) => {
+                return Some(LiveFeedKind::Gift);
+            }
+            "follow" if settings.sound_enabled_for(LiveFeedKind::Follow) => found_follow = true,
+            "share" if settings.sound_enabled_for(LiveFeedKind::Share) => found_share = true,
+            _ => {}
+        }
+    }
+    if found_follow {
+        Some(LiveFeedKind::Follow)
+    } else if found_share {
+        Some(LiveFeedKind::Share)
+    } else {
+        None
     }
 }
 
