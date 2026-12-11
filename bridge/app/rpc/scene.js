@@ -6,6 +6,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     app,
     applyLayoutCanvasViewport,
     buildAudioSettingParam,
+    buildSceneLayerSignature,
     buildVisualUniAttrForEntry,
     callMediaSdk,
     cleanupDeferredTransitionScene,
@@ -246,7 +247,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
         clearVisualResyncTimer(entry.visualId);
         await destroyEntryVisualFilters(entry);
         toRemoveVisuals.push(entry.visualId);
-        destroyBrowserSource(clientId);
+        destroyBrowserSource(clientId, { deleteFiles: entry.kind === 'browser' });
         state.visualRuntimeState.delete(entry.visualId);
         state.visualLayerMap.delete(clientId);
       }
@@ -341,24 +342,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     for (const layer of desiredLayers) {
       const clientId = String(layer.id);
       const normKind = String(layer.kind || 'monitor').trim().toLowerCase();
-      const sig = JSON.stringify({
-        kind: normKind,
-        sourceKey: layer.sourceKey || '',
-        imagePath: layer.imagePath || '',
-        mediaPath: layer.mediaPath || '',
-        mediaLoop: layer.mediaLoop !== false,
-        mediaHardDecode: layer.mediaHardDecode !== false,
-        mediaRestartOnActive: Boolean(layer.mediaRestartOnActive),
-        showCursor: layer.showCursor !== false,
-        forceWinrt: layer.forceWinrt !== false,
-        forbidGameInject: Boolean(layer.forbidGameInject),
-        browserMuted: normKind === 'browser' ? Boolean(layer.payload && layer.payload.muted) : false,
-        browserCss: normKind === 'browser' ? String((layer.payload && layer.payload.customCss) || '') : '',
-        browserDims:
-          normKind === 'browser'
-            ? `${Number(layer.sourceWidth) || 800}x${Number(layer.sourceHeight) || 600}@${Number(layer.cameraFps) || 20}`
-            : '',
-      });
+      const sig = buildSceneLayerSignature(layer);
 
       let existing = state.visualLayerMap.get(clientId);
       if (existing && existing.signature !== sig) {

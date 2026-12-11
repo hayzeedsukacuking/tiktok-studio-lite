@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
+const path = require('node:path');
 const zlib = require('node:zlib');
 const protobuf = require('protobufjs');
 
@@ -3644,6 +3645,115 @@ function clampBrowserSourceDimensions(rawWidth, rawHeight) {
   return { width, height };
 }
 
+function buildSceneLayerSignature(layer) {
+  const normKind = String((layer && layer.kind) || 'monitor').trim().toLowerCase();
+  const payload = layer && layer.payload && typeof layer.payload === 'object' ? layer.payload : null;
+  return JSON.stringify({
+    kind: normKind,
+    sourceKey: (layer && layer.sourceKey) || '',
+    imagePath: (layer && layer.imagePath) || '',
+    mediaPath: (layer && layer.mediaPath) || '',
+    mediaLoop: !layer || layer.mediaLoop !== false,
+    mediaHardDecode: !layer || layer.mediaHardDecode !== false,
+    mediaRestartOnActive: Boolean(layer && layer.mediaRestartOnActive),
+    showCursor: !layer || layer.showCursor !== false,
+    forceWinrt: !layer || layer.forceWinrt !== false,
+    forbidGameInject: Boolean(layer && layer.forbidGameInject),
+    browserUrl:
+      normKind === 'browser' ? String((payload && payload.url) || (layer && layer.sourceKey) || '') : '',
+    browserMuted: normKind === 'browser' ? Boolean(payload && payload.muted) : false,
+    browserCss: normKind === 'browser' ? String((payload && payload.customCss) || '') : '',
+    browserDims:
+      normKind === 'browser'
+        ? `${Number(layer && layer.sourceWidth) || 800}x${Number(layer && layer.sourceHeight) || 600}@${Number(layer && layer.cameraFps) || 20}`
+        : '',
+  });
+}
+
+const BROWSER_FRAME_ARTIFACT_SUFFIXES = Object.freeze([
+  '_0.png',
+  '_1.png',
+  '_latest.png',
+  '_latest.png.tmp',
+  '_debug.log',
+]);
+
+const MANAGED_BROWSER_FRAME_FILE_RE =
+  /^browser_[A-Za-z0-9_-]{1,48}_(?:0\.png|1\.png|latest\.png|latest\.png\.tmp|debug\.log)$/;
+
+const BROWSER_FRAME_STALE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function browserFrameArtifactFilenames(clientId) {
+  const safeId = sanitizeBrowserLayerId(clientId);
+  return BROWSER_FRAME_ARTIFACT_SUFFIXES.map((suffix) => `browser_${safeId}${suffix}`);
+}
+
+function isManagedBrowserFrameFile(filename) {
+  return typeof filename === 'string' && MANAGED_BROWSER_FRAME_FILE_RE.test(filename);
+}
+
+function deleteBrowserFrameFiles(frameDir, clientId, onError) {
+  if (!frameDir) return [];
+  const removed = [];
+  for (const name of browserFrameArtifactFilenames(clientId)) {
+    const fullPath = path.join(frameDir, name);
+    try {
+      fs.unlinkSync(fullPath);
+      removed.push(name);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      if (typeof onError === 'function') {
+        onError(name, err);
+      }
+    }
+  }
+  return removed;
+}
+
+function cleanupStaleBrowserFrameFiles(
+  frameDir,
+  nowMs = Date.now(),
+  maxAgeMs = BROWSER_FRAME_STALE_MAX_AGE_MS,
+  onError
+) {
+  const deleted = [];
+  const kept = [];
+  if (!frameDir || !fs.existsSync(frameDir)) {
+    return { deleted, kept };
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(frameDir, { withFileTypes: true });
+  } catch (err) {
+    if (typeof onError === 'function') onError(frameDir, err);
+    return { deleted, kept };
+  }
+  const cutoff = nowMs - Math.max(0, Number(maxAgeMs) || 0);
+  for (const entry of entries) {
+    // Only consider direct regular files inside browser_frames; never touch directories or symlinks.
+    if (!entry.isFile()) continue;
+    if (!isManagedBrowserFrameFile(entry.name)) {
+      kept.push(entry.name);
+      continue;
+    }
+    const fullPath = path.join(frameDir, entry.name);
+    try {
+      const st = fs.lstatSync(fullPath);
+      if (!st.isFile()) continue;
+      if (st.mtimeMs < cutoff) {
+        fs.unlinkSync(fullPath);
+        deleted.push(entry.name);
+      } else {
+        kept.push(entry.name);
+      }
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      if (typeof onError === 'function') onError(entry.name, err);
+    }
+  }
+  return { deleted, kept };
+}
+
 const CONSOLE_MESSAGE_LEVELS = Object.freeze({
   0: 'verbose',
   1: 'info',
@@ -3859,6 +3969,12 @@ module.exports = {
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
+  buildSceneLayerSignature,
+  BROWSER_FRAME_STALE_MAX_AGE_MS,
+  browserFrameArtifactFilenames,
+  isManagedBrowserFrameFile,
+  deleteBrowserFrameFiles,
+  cleanupStaleBrowserFrameFiles,
   normalizeConsoleMessageArgs,
   BROWSER_DEBUG_LOG_MAX_BYTES,
   BROWSER_DEBUG_LOG_KEEP_BYTES,

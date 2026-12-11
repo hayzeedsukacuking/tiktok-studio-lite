@@ -888,6 +888,11 @@ impl StudioLiteApp {
         let mut alert_feed_modified = false;
         let mut clicked_done_props = false;
         let mut alert_feed_settings = self.profile.live_feed_settings.clone();
+        let mut browser_url_draft = self
+            .edit_browser_url_draft
+            .take()
+            .filter(|(lid, _)| lid == &edit_id)
+            .map(|(_, draft)| draft);
         let is_alert_layer = self
             .active_scene()
             .layers
@@ -1094,12 +1099,14 @@ impl StudioLiteApp {
                         });
                     }
                     LayerKind::Browser => {
-                        let mut cur_url = layer
+                        let committed_url = layer
                             .payload
                             .get("url")
                             .and_then(Value::as_str)
                             .unwrap_or(layer.source_key.as_str())
                             .to_string();
+                        let draft_url =
+                            browser_url_draft.get_or_insert_with(|| committed_url.clone());
                         let mut cur_muted = layer
                             .payload
                             .get("muted")
@@ -1113,19 +1120,17 @@ impl StudioLiteApp {
                             .to_string();
                         let mut cur_w = (layer.source_width.round() as u32).clamp(160, 1920);
                         let mut cur_h = (layer.source_height.round() as u32).clamp(90, 1920);
-                        let mut changed = false;
+                        let mut other_changed = false;
 
                         ui.label(RichText::new("URL").color(TEXT_SECONDARY).size(12.0));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut cur_url)
-                                    .desired_width(inner_w)
-                                    .margin(Margin::symmetric(8, 5)),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
+                        let url_resp = ui.add(
+                            egui::TextEdit::singleline(draft_url)
+                                .desired_width(inner_w)
+                                .margin(Margin::symmetric(8, 5)),
+                        );
+                        let url_commit_requested = url_resp.lost_focus()
+                            || (url_resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label("Width");
@@ -1137,7 +1142,7 @@ impl StudioLiteApp {
                                 )
                                 .changed()
                             {
-                                changed = true;
+                                other_changed = true;
                             }
                             ui.label("Height");
                             if ui
@@ -1148,18 +1153,18 @@ impl StudioLiteApp {
                                 )
                                 .changed()
                             {
-                                changed = true;
+                                other_changed = true;
                             }
                             ui.label("FPS");
                             if ui
                                 .add(egui::DragValue::new(&mut layer.camera_fps).range(5..=30))
                                 .changed()
                             {
-                                changed = true;
+                                other_changed = true;
                             }
                         });
                         if ui.checkbox(&mut cur_muted, "Mute browser audio").changed() {
-                            changed = true;
+                            other_changed = true;
                         }
                         ui.label(
                             RichText::new("Custom CSS (optional)")
@@ -1174,19 +1179,25 @@ impl StudioLiteApp {
                             )
                             .changed()
                         {
-                            changed = true;
+                            other_changed = true;
                         }
                         ui.add_space(4.0);
                         if ui.button("Refresh Cache").clicked() {
                             refresh_browser_for_layer = Some(layer.id.clone());
                         }
-                        if changed {
-                            let trimmed = cur_url.trim().to_string();
-                            layer.source_key = trimmed.clone();
+                        let trimmed_draft = draft_url.trim().to_string();
+                        let url_changed = url_commit_requested && trimmed_draft != committed_url;
+                        if url_changed || other_changed {
+                            let effective_url = if url_changed {
+                                trimmed_draft
+                            } else {
+                                committed_url
+                            };
+                            layer.source_key = effective_url.clone();
                             layer.source_width = cur_w as f32;
                             layer.source_height = cur_h as f32;
                             layer.payload = json!({
-                                "url": trimmed,
+                                "url": effective_url,
                                 "muted": cur_muted,
                                 "customCss": cur_css,
                             });
@@ -1948,11 +1959,38 @@ impl StudioLiteApp {
             self.save_profile();
         }
         if clicked_done_props {
+            if let Some(draft) = browser_url_draft.take() {
+                let trimmed = draft.trim().to_string();
+                if let Some(layer) = self
+                    .active_scene_mut()
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id == edit_id && l.kind == LayerKind::Browser)
+                {
+                    let committed = layer
+                        .payload
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(layer.source_key.as_str());
+                    if trimmed != committed {
+                        layer.source_key = trimmed.clone();
+                        if let Some(obj) = layer.payload.as_object_mut() {
+                            obj.insert("url".into(), json!(trimmed));
+                        } else {
+                            layer.payload = json!({ "url": trimmed });
+                        }
+                        self.mark_scene_dirty();
+                    }
+                }
+            }
             self.save_profile();
             open = false;
         }
         if !open {
             self.edit_source_layer_id = None;
+            self.edit_browser_url_draft = None;
+        } else {
+            self.edit_browser_url_draft = browser_url_draft.map(|draft| (edit_id, draft));
         }
     }
 

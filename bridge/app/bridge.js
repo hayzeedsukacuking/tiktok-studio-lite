@@ -22,6 +22,9 @@ const {
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
+  buildSceneLayerSignature,
+  deleteBrowserFrameFiles,
+  cleanupStaleBrowserFrameFiles,
   normalizeConsoleMessageArgs,
   BROWSER_DEBUG_LOG_MAX_BYTES,
   BROWSER_DEBUG_LOG_KEEP_BYTES,
@@ -2724,25 +2727,37 @@ const TRANSPARENT_1X1_PNG = Buffer.from(
   'base64'
 );
 
-function destroyBrowserSource(clientId) {
+function destroyBrowserSource(clientId, options = {}) {
+  const deleteFiles = Boolean(options && options.deleteFiles);
   const rec = state.browserWindows.get(clientId);
-  if (!rec) return;
-  state.browserWindows.delete(clientId);
-  if (rec.captureTimer) {
-    clearInterval(rec.captureTimer);
-    rec.captureTimer = null;
-  }
-  if (rec.flushTimer) {
-    clearTimeout(rec.flushTimer);
-    rec.flushTimer = null;
-  }
-  rec.pendingPng = null;
-  rec.lastPng = null;
-  try {
-    if (rec.win && !rec.win.isDestroyed()) {
-      rec.win.destroy();
+  if (rec) {
+    state.browserWindows.delete(clientId);
+    if (rec.captureTimer) {
+      clearInterval(rec.captureTimer);
+      rec.captureTimer = null;
     }
-  } catch {}
+    if (rec.flushTimer) {
+      clearTimeout(rec.flushTimer);
+      rec.flushTimer = null;
+    }
+    rec.pendingPng = null;
+    rec.lastPng = null;
+    try {
+      if (rec.win && !rec.win.isDestroyed()) {
+        rec.win.destroy();
+      }
+    } catch {}
+  }
+  if (deleteFiles) {
+    const frameDir = path.join(userDataDir, 'browser_frames');
+    deleteBrowserFrameFiles(frameDir, clientId, (name, err) => {
+      sendEvent('bridge.warn', {
+        stage: 'browserSourceCleanup',
+        layerId: clientId,
+        message: `Failed deleting ${name}: ${String(err)}`,
+      });
+    });
+  }
 }
 
 function destroyAllBrowserSources() {
@@ -4173,6 +4188,7 @@ const rpcCtx = {
   buildCreateRoomTopicParams,
   buildRecordStreamConfig,
   buildRoomChatPayload,
+  buildSceneLayerSignature,
   buildVisualUniAttrForEntry,
   callMediaSdk,
   checkAllDynamicVisualsForSizeChanges,
@@ -4297,6 +4313,8 @@ app.whenReady().then(async () => {
   session.defaultSession.clearCache().catch(() => {});
   // Clear HTTP cache only for the isolated browser-source partition; keep overlay cookies intact.
   session.fromPartition(BROWSER_SOURCE_PARTITION).clearCache().catch(() => {});
+  // Sweep stale (>7 days) orphan frame/log artifacts inside browser_frames only.
+  cleanupStaleBrowserFrameFiles(path.join(userDataDir, 'browser_frames'));
   await initTtnetAndMetaSec();
 
   // One-shot read-only Webcast precheck diagnostic mode (verifies 1.41.2 version_code/sdk headers without going live)

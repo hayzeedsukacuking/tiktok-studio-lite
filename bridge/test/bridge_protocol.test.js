@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const {
   BLOAT_EXCLUSIONS,
@@ -72,6 +73,11 @@ const {
   validateBrowserSourceUrl,
   sanitizeBrowserLayerId,
   clampBrowserSourceDimensions,
+  buildSceneLayerSignature,
+  browserFrameArtifactFilenames,
+  isManagedBrowserFrameFile,
+  deleteBrowserFrameFiles,
+  cleanupStaleBrowserFrameFiles,
   normalizeConsoleMessageArgs,
   truncateDebugLogBuffer,
   buildBrowserVisibilityOverrideScript,
@@ -2268,4 +2274,74 @@ test('clampBrowserSourceDimensions supports 1080x1920 portrait and enforces boun
   assert.deepEqual(clampBrowserSourceDimensions(50, 40), { width: 160, height: 90 });
   assert.deepEqual(clampBrowserSourceDimensions(3840, 2160), { width: 1920, height: 1920 });
   assert.deepEqual(clampBrowserSourceDimensions(0, 0), { width: 800, height: 600 });
+});
+
+test('buildSceneLayerSignature changes when browser payload.url changes even if sourceKey is unchanged', () => {
+  const base = {
+    id: 'browser_1',
+    kind: 'browser',
+    sourceKey: 'https://sociabuzz.com/initial',
+    sourceWidth: 1080,
+    sourceHeight: 1920,
+    cameraFps: 20,
+    payload: { url: 'https://sociabuzz.com/initial', muted: false, customCss: '' },
+  };
+  const updatedPayloadUrl = {
+    ...base,
+    payload: { url: 'https://sociabuzz.com/updated', muted: false, customCss: '' },
+  };
+  assert.notEqual(buildSceneLayerSignature(base), buildSceneLayerSignature(updatedPayloadUrl));
+});
+
+test('deleteBrowserFrameFiles and cleanupStaleBrowserFrameFiles only delete managed browser frame files', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-bframes-'));
+  try {
+    const frameDir = path.join(tmpRoot, 'browser_frames');
+    const outsideFile = path.join(tmpRoot, 'keep_me.txt');
+    fs.mkdirSync(frameDir, { recursive: true });
+    fs.writeFileSync(outsideFile, 'do not touch');
+
+    const expectedNames = browserFrameArtifactFilenames('browser_1');
+    assert.deepEqual(expectedNames, [
+      'browser_browser_1_0.png',
+      'browser_browser_1_1.png',
+      'browser_browser_1_latest.png',
+      'browser_browser_1_latest.png.tmp',
+      'browser_browser_1_debug.log',
+    ]);
+    for (const name of expectedNames) {
+      fs.writeFileSync(path.join(frameDir, name), 'x');
+    }
+    fs.writeFileSync(path.join(frameDir, 'browser_other_latest.png'), 'keep');
+    fs.writeFileSync(path.join(frameDir, 'unrelated.png'), 'keep');
+
+    const removed = deleteBrowserFrameFiles(frameDir, 'browser_1');
+    assert.equal(removed.length, 5);
+    for (const name of expectedNames) {
+      assert.equal(fs.existsSync(path.join(frameDir, name)), false);
+    }
+    assert.equal(fs.existsSync(path.join(frameDir, 'browser_other_latest.png')), true);
+    assert.equal(fs.existsSync(path.join(frameDir, 'unrelated.png')), true);
+
+    // Age sweep (>7 days): deletes stale managed file, keeps fresh managed file and unrelated files
+    const staleManaged = path.join(frameDir, 'browser_old_debug.log');
+    const freshManaged = path.join(frameDir, 'browser_other_latest.png');
+    const staleUnrelated = path.join(frameDir, 'unrelated.png');
+    fs.writeFileSync(staleManaged, 'old log');
+    const nowMs = Date.now();
+    const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(staleManaged, tenDaysAgo, tenDaysAgo);
+    fs.utimesSync(staleUnrelated, tenDaysAgo, tenDaysAgo);
+    assert.equal(isManagedBrowserFrameFile('browser_old_debug.log'), true);
+    assert.equal(isManagedBrowserFrameFile('unrelated.png'), false);
+
+    const sweep = cleanupStaleBrowserFrameFiles(frameDir, nowMs);
+    assert.deepEqual(sweep.deleted, ['browser_old_debug.log']);
+    assert.equal(fs.existsSync(staleManaged), false);
+    assert.equal(fs.existsSync(freshManaged), true);
+    assert.equal(fs.existsSync(staleUnrelated), true);
+    assert.equal(fs.existsSync(outsideFile), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
