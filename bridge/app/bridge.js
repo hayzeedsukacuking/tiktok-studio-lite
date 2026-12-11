@@ -88,6 +88,18 @@ const {
 } = require('./protocol_core.js');
 
 const GAME_HOOK_FALLBACK_TIMEOUT_MS = 3000;
+const BRIDGE_DEBUG_ENABLED = process.env.TTL_BRIDGE_DEBUG === '1';
+
+function debugBridgeCatch(context, err) {
+  if (!BRIDGE_DEBUG_ENABLED) return;
+  const raw = err && err.message ? err.message : String(err || 'unknown');
+  const safe = redactInlineUrls(raw).slice(0, 400);
+  try {
+    process.stderr.write(`[bridge:debug] ${context}: ${safe}\n`);
+  } catch {
+    // Best-effort stderr output; parent process may have closed stdio pipes.
+  }
+}
 const BROWSER_SOURCE_PARTITION = 'persist:browser-sources';
 const BROWSER_PREVIEW_MIN_INTERVAL_MS = 100; // ~10 fps max disk writes for preview _latest.png
 
@@ -272,7 +284,9 @@ function loadOrCreateDeviceIds() {
         return;
       }
     }
-  } catch {}
+  } catch (err) {
+    debugBridgeCatch('loadOrCreateDeviceIds', err);
+  }
   const randDigits = () =>
     '73' + Array.from(crypto.randomBytes(17), (b) => String(b % 10)).join('');
   state.deviceId = randDigits();
@@ -463,12 +477,14 @@ async function syncSessionCookiesAcrossDomains(extraRawCookieLines = []) {
           sameSite: 'no_restriction',
           expirationDate: c.expirationDate,
         })
-        .catch(() => {})
+        .catch((err) => debugBridgeCatch('syncSessionCookies.set', err))
     );
     await Promise.all(tasks);
   }
-  await session.defaultSession.cookies.flushStore().catch(() => {});
-  await refreshMetaSecDomain().catch(() => {});
+  await session.defaultSession.cookies
+    .flushStore()
+    .catch((err) => debugBridgeCatch('syncSessionCookies.flushStore', err));
+  await refreshMetaSecDomain().catch((err) => debugBridgeCatch('refreshMetaSecDomain', err));
 }
 
 async function refreshMetaSecDomain() {
@@ -480,7 +496,9 @@ async function refreshMetaSecDomain() {
     try {
       const disp = await electron.ttnet.urlDispatch(MSSDK_DISPATCH_URL);
       if (disp && disp.finalURL) domain = disp.finalURL;
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('refreshMetaSecDomain.urlDispatch', err);
+    }
   }
   await electron.metaSecOV.setParams({
     appID: String(TIKTOK_STUDIO_AID),
@@ -528,7 +546,9 @@ function initTtnetBeforeReady() {
       }
       try {
         fs.writeFileSync(ttnetJsonPath, JSON.stringify(bootCfg, null, 2), 'utf8');
-      } catch {}
+      } catch (err) {
+        debugBridgeCatch('initTtnetBeforeReady.writeTtnetJson', err);
+      }
       electron.ttnet.startWithParams(bootCfg);
       state.ttnetReady = true;
     } catch (err) {
@@ -550,7 +570,9 @@ async function initTtnetAndMetaSec() {
         try {
           const disp = await electron.ttnet.urlDispatch(MSSDK_DISPATCH_URL);
           if (disp && disp.finalURL) domain = disp.finalURL;
-        } catch {}
+        } catch (err) {
+          debugBridgeCatch('initTtnetAndMetaSec.urlDispatch', err);
+        }
       }
       const res = await electron.metaSecOV.init({
         appID: String(TIKTOK_STUDIO_AID),
@@ -580,7 +602,9 @@ function getPrimaryScreenSize() {
         return { width: disp.size.width, height: disp.size.height };
       }
     }
-  } catch {}
+  } catch (err) {
+    debugBridgeCatch('getPrimaryScreenSize', err);
+  }
   return { width: 1920, height: 1080 };
 }
 
@@ -606,7 +630,9 @@ function sendElectronNetRequest(urlStr, method, headers, bodyStr, timeoutMs = 45
         settled = true;
         try {
           req.abort();
-        } catch {}
+        } catch {
+          // Best-effort abort on timed-out Electron net request.
+        }
         reject(new Error(`TTNet request timed out after ${timeoutMs}ms: ${urlStr}`));
       }
     }, timeoutMs);
@@ -674,7 +700,9 @@ async function ttFetchWithMeta(rawUrl, options = {}) {
     try {
       const d = await electron.ttnet.urlDispatch(rawUrl);
       if (d && d.finalURL) finalUrl = d.finalURL;
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('ttFetchWithMeta.urlDispatch', err);
+    }
   }
 
   const pkgVersion = getInstalledStudioVersion();
@@ -887,7 +915,9 @@ function fetchRawHttpsBinary(rawUrl, timeoutMs = 6500, redirectsLeft = 4) {
     const timer = setTimeout(() => {
       try {
         req.destroy(new Error(`HTTPS CDN request timed out after ${timeoutMs}ms`));
-      } catch {}
+      } catch {
+        // Best-effort socket teardown after request timeout.
+      }
     }, timeoutMs);
 
     req.on('error', (err) => {
@@ -925,7 +955,9 @@ function fetchRawCdnBinary(rawUrl, timeoutMs = 6500) {
           settled = true;
           try {
             req.abort();
-          } catch {}
+          } catch {
+            // Best-effort abort on timed-out CDN binary request.
+          }
           reject(new Error(`CDN request timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
@@ -1047,7 +1079,9 @@ function connectImWebSocket(wsUrl, extraHeaders, handlers) {
     closed = true;
     try {
       sock.destroy();
-    } catch {}
+    } catch {
+      // Best-effort TLS socket teardown during WS shutdown.
+    }
     if (err && handlers.onError) handlers.onError(err);
     if (handlers.onClose) handlers.onClose();
   }
@@ -1117,7 +1151,9 @@ function connectImWebSocket(wsUrl, extraHeaders, handlers) {
       if (opcode === 0x9) {
         try {
           sock.write(buildWsClientFrame(0x0a, payload));
-        } catch {}
+        } catch (err) {
+          debugBridgeCatch('ws.pongWrite', err);
+        }
         continue;
       }
       if (opcode === 0x0a) continue;
@@ -1185,7 +1221,9 @@ function connectImWebSocket(wsUrl, extraHeaders, handlers) {
       if (!closed && upgraded && !sock.destroyed) {
         try {
           sock.write(buildWsClientFrame(0x8, Buffer.alloc(0)));
-        } catch {}
+        } catch {
+          // Best-effort WS close frame; socket may already be closed.
+        }
       }
       finishClose(null);
     },
@@ -1246,7 +1284,9 @@ const liveIm = {
       this.wsConnected = false;
       try {
         c.close();
-      } catch {}
+      } catch {
+        // Best-effort IM WebSocket cleanup.
+      }
     }
   },
 
@@ -1402,7 +1442,9 @@ const liveIm = {
                 this.dedupAndEmit(resp, 'ws');
               }
             }
-          } catch {}
+          } catch (err) {
+            debugBridgeCatch('liveIm.onBinary', err);
+          }
         },
         onError: () => {},
         onClose: () => {
@@ -1467,7 +1509,9 @@ const liveIm = {
           }
           this.dedupAndEmit(resp, 'poll');
           if (resp.fetchType === 1 && resp.pushServer && !this.wsClient) {
-            this.tryUpgradeWebSocket(gen, resp).catch(() => {});
+            this.tryUpgradeWebSocket(gen, resp).catch((err) =>
+              debugBridgeCatch('liveIm.tryUpgradeWebSocket', err)
+            );
           }
           const nextDelay = Math.max(1000, Number(resp.fetchInterval) || 1000);
           this.schedulePoll(gen, nextDelay, String(Date.now() - t0));
@@ -1497,7 +1541,9 @@ const liveIm = {
     this.active = true;
     this.roomId = rid;
     const gen = ++this.gen;
-    await syncSessionCookiesAcrossDomains().catch(() => {});
+    await syncSessionCookiesAcrossDomains().catch((err) =>
+      debugBridgeCatch('liveIm.start.syncCookies', err)
+    );
     if (!this.active || gen !== this.gen) return { ok: false };
     sendEvent('im.status', { roomId: rid, state: 'connecting', transport: 'poll' });
     this.pollOnce(gen, '0');
@@ -1601,7 +1647,9 @@ async function buildAuthStatus() {
         }
         if (nickname || uid) break;
       }
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('buildAuthStatus.webcastInfo', err);
+    }
   }
 
   if (!nickname || !avatarUrl) {
@@ -1616,7 +1664,9 @@ async function buildAuthStatus() {
           avatarUrl = String(acc.data.avatar_url);
         }
       }
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('buildAuthStatus.accountInfo', err);
+    }
   }
 
   return { loggedIn: true, uid, nickname, avatarUrl, cookieCount: cookies.length };
@@ -1657,7 +1707,9 @@ function handleStNativeMessage(rawJson) {
             },
           })
         );
-      } catch {}
+      } catch (err) {
+        debugBridgeCatch('stService.selectTextureReq', err);
+      }
     } else if (stPendingConfirm && stPendingConfirm.textureId === content.textureId) {
       const waiter = stPendingConfirm;
       stPendingConfirm = null;
@@ -1677,7 +1729,9 @@ function handleStNativeMessage(rawJson) {
             },
           })
         );
-      } catch {}
+      } catch (err) {
+        debugBridgeCatch('stService.confirmTextureReq', err);
+      }
     } else if (stPendingConfirm && stPendingConfirm.textureId === content.textureId) {
       const waiter = stPendingConfirm;
       stPendingConfirm = null;
@@ -1719,7 +1773,9 @@ function loadMediaSdkAddon() {
       mediaClient.NativeBridgeSetRecvMessageHandler((rawMsg) => {
         handleStNativeMessage(rawMsg);
       });
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('loadMediaSdkAddon.setRecvMessageHandler', err);
+    }
   }
 
   mediaClient.MS_API_SetCallback((code, _callId, _success, payload) => {
@@ -1775,7 +1831,9 @@ function loadMediaSdkAddon() {
                 state.lastStreamError = null;
                 if (state.activeStreamId && state.seiSentForStreamId !== state.activeStreamId) {
                   state.seiSentForStreamId = state.activeStreamId;
-                  pushLiveStudioSei(state.canvasWidth, state.canvasHeight).catch(() => {});
+                  pushLiveStudioSei(state.canvasWidth, state.canvasHeight).catch((err) =>
+                    debugBridgeCatch('streamConnected.pushSei', err)
+                  );
                 }
               } else if (classified.status === 'error') {
                 state.isStreaming = false;
@@ -1788,7 +1846,9 @@ function loadMediaSdkAddon() {
             for (const listener of Array.from(streamEventListeners)) {
               try {
                 listener(streamEvt, classified);
-              } catch {}
+              } catch (err) {
+                debugBridgeCatch('streamEventListener', err);
+              }
             }
 
             sendEvent('mediasdk.streamEvent', {
@@ -1894,7 +1954,9 @@ function loadMediaSdkAddon() {
             const oldCid = trEvt && trEvt.oldCanvasId ? String(trEvt.oldCanvasId) : '';
             if (oldCid && state.pendingTransitionCleanups.has(oldCid)) {
               setTimeout(() => {
-                cleanupDeferredTransitionScene(oldCid).catch(() => {});
+                cleanupDeferredTransitionScene(oldCid).catch((err) =>
+                  debugBridgeCatch('cleanupDeferredTransitionScene', err)
+                );
               }, 80);
             }
           } else {
@@ -1948,7 +2010,9 @@ function loadMediaSdkAddon() {
               errorMessage: 'MediaSDK_Server IPC disconnected',
             }
           );
-        } catch {}
+        } catch (err) {
+          debugBridgeCatch('ipcDisconnect.streamListener', err);
+        }
       }
       for (const [id, entry] of pendingSdkCalls.entries()) {
         clearTimeout(entry.timer);
@@ -2002,11 +2066,15 @@ function elevateMediaProcessPriorities() {
       : -7;
   try {
     os.setPriority(process.pid, prio);
-  } catch {}
+  } catch {
+    // Best-effort OS priority elevation; may be denied under restricted tokens.
+  }
   if (state.mediaServerPid && Number(state.mediaServerPid) > 0) {
     try {
       os.setPriority(Number(state.mediaServerPid), prio);
-    } catch {}
+    } catch {
+      // Best-effort OS priority elevation for MediaSDK_Server child process.
+    }
   }
 }
 
@@ -2036,16 +2104,22 @@ async function initMediaSdk(params = {}) {
         let mtimeMs = 0;
         try {
           mtimeMs = fs.statSync(full).mtimeMs;
-        } catch {}
+        } catch {
+          // Best-effort log rotation stat; treat unreadable files as oldest.
+        }
         return { full, mtimeMs };
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const stale of oldLogs.slice(12)) {
       try {
         fs.unlinkSync(stale.full);
-      } catch {}
+      } catch {
+        // Best-effort log prune; file may still be open by another process.
+      }
     }
-  } catch {}
+  } catch (err) {
+    debugBridgeCatch('initMediaSdk.pruneLogs', err);
+  }
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
 
@@ -2183,7 +2257,9 @@ async function initMediaSdk(params = {}) {
     if (typeof rc.NativeBridgeConnect === 'function') {
       try {
         rc.NativeBridgeDisconnect();
-      } catch {}
+      } catch {
+        // Best-effort reset of any prior STService connection before reconnecting.
+      }
       const started = rc.NativeBridgeConnect(state.stChannelName);
       if (started) {
         const deadline = Date.now() + 3000;
@@ -2196,11 +2272,15 @@ async function initMediaSdk(params = {}) {
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    debugBridgeCatch('initMediaSdk.stConnect', err);
+  }
 
   // Keep EnablePreview false until ensureHeadlessSharedTextureSurface confirms the STService
   // DX11 shared texture, preventing any 0x0 preview.cc(134) tick before scene layout is set.
-  await callMediaSdk('ls_config.EnablePreview', { enable: false }).catch(() => {});
+  await callMediaSdk('ls_config.EnablePreview', { enable: false }).catch((err) =>
+    debugBridgeCatch('initMediaSdk.disablePreview', err)
+  );
 
   return {
     ready: true,
@@ -2420,7 +2500,9 @@ async function resyncVisualEntryForLiveSize(clientId, entry, { forceNotify = fal
     const prevCapType =
       entry.lastAppliedCaptureType === undefined ? null : entry.lastAppliedCaptureType;
 
-    await refreshVisualClientCrop(entry, { waitForFrameMs: 0 }).catch(() => {});
+    await refreshVisualClientCrop(entry, { waitForFrameMs: 0 }).catch((err) =>
+    debugBridgeCatch('resyncVisualEntry.refreshClientCrop', err)
+  );
     if (state.visualLayerMap.get(clientId) !== entry) return false;
 
     const nextUniAttr = buildVisualUniAttrForEntry(
@@ -2495,7 +2577,9 @@ function scheduleVisualSizeResync(visualId, delayMs = 80) {
     state.visualResyncTimers.delete(key);
     const matched = findVisualEntryByVisualId(key);
     if (!matched) return;
-    resyncVisualEntryForLiveSize(matched[0], matched[1]).catch(() => {});
+    resyncVisualEntryForLiveSize(matched[0], matched[1]).catch((err) =>
+      debugBridgeCatch('scheduleVisualResync', err)
+    );
   }, Math.max(10, Number(delayMs) || 80));
   if (typeof timer.unref === 'function') timer.unref();
   state.visualResyncTimers.set(key, timer);
@@ -2561,7 +2645,9 @@ function scheduleAllDynamicVisualsSizeCheck(delayMs = 120) {
   }
   state.allVisualSizeCheckTimer = setTimeout(() => {
     state.allVisualSizeCheckTimer = null;
-    checkAllDynamicVisualsForSizeChanges({ forceRefresh: false }).catch(() => {});
+    checkAllDynamicVisualsForSizeChanges({ forceRefresh: false }).catch((err) =>
+      debugBridgeCatch('scheduleAllVisualSizeCheck', err)
+    );
   }, Math.max(20, Number(delayMs) || 120));
   if (typeof state.allVisualSizeCheckTimer.unref === 'function') {
     state.allVisualSizeCheckTimer.unref();
@@ -2724,7 +2810,9 @@ async function createClientAreaWindowVisual(effectiveLayer, rawWindowParam, canv
           uniAttr: gameClientAttr,
         };
       }
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('createClientAreaWindowVisual.gameWgc', err);
+    }
   }
 
   const winUniAttr = buildVisualUniAttrFromLayer(effectiveLayer, canvasW, canvasH, fps, 1);
@@ -2857,7 +2945,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
           uniAttr: gameUniAttr,
         };
       }
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('createVisualForLayer.lsGameCreate', err);
+    }
 
     const fallbackCreated = await createClientAreaWindowVisual(
       effectiveLayer,
@@ -3385,7 +3475,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       await callMediaSdk('ls_fav.EnableLoop', {
         visualId: res.visualId,
         loop: Boolean(createParam.materialParam.loop),
-      }).catch(() => {});
+      }).catch((err) => debugBridgeCatch('createVisualForLayer.favEnableLoop', err));
     }
     return {
       visualId: (res && res.visualId) || null,
@@ -3467,7 +3557,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         implVersion: 1,
       },
     });
-  } catch {}
+  } catch (err) {
+    debugBridgeCatch('createVisualForLayer.monitorCreatePrimary', err);
+  }
   if ((!res || !res.visualId) && preferredMonitorType !== 2) {
     res = await callMediaSdk('ls_monitor.Create', {
       visualUniAttr: uniAttr,
@@ -3591,7 +3683,7 @@ async function ensureHeadlessSharedTextureSurface(width, height) {
   await callMediaSdk('ls_layout.SetDisplay', {
     videoModelId: 0,
     showView: true,
-  }).catch(() => {});
+  }).catch((err) => debugBridgeCatch('ensureHeadlessSharedTextureSurface.setDisplay', err));
 
   const prevResp = await callMediaSdk('ls_layout.GetPreviewIdFromVideoModel', {
     videoModelId: 0,
@@ -3612,7 +3704,9 @@ async function ensureHeadlessSharedTextureSurface(width, height) {
     state.stTextureHeight === height &&
     state.stTextureId
   ) {
-    await callMediaSdk('ls_config.EnablePreview', { enable: true }).catch(() => {});
+    await callMediaSdk('ls_config.EnablePreview', { enable: true }).catch((err) =>
+      debugBridgeCatch('ensureHeadlessSharedTextureSurface.enablePreviewCached', err)
+    );
     return true;
   }
 
@@ -3661,7 +3755,9 @@ async function ensureHeadlessSharedTextureSurface(width, height) {
     state.stPreviewId = previewIdNum;
     state.stTextureWidth = width;
     state.stTextureHeight = height;
-    await callMediaSdk('ls_config.EnablePreview', { enable: true }).catch(() => {});
+    await callMediaSdk('ls_config.EnablePreview', { enable: true }).catch((err) =>
+      debugBridgeCatch('ensureHeadlessSharedTextureSurface.enablePreview', err)
+    );
     return true;
   }
   return false;
@@ -3704,7 +3800,7 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
         pixelFormat: 3, // PIXEL_FORMAT_NV12
         focusNv12: false,
       },
-    }).catch(() => {});
+    }).catch((err) => debugBridgeCatch('ensureCanvasReady.setMixParameter', err));
   }
 
   if (
@@ -3720,10 +3816,14 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
       await callMediaSdk('ls_canvas.RemoveLayers', {
         canvasId: state.activeCanvasId,
         layerIds: existingVisuals,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort cleanup of previous layout mode layers.
+      });
       await callMediaSdk('ls_visual.Remove', {
         visualIds: existingVisuals,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort cleanup of previous layout mode visuals.
+      });
     }
     state.visualLayerMap.clear();
     state.activeVisualIds = [];
@@ -3748,7 +3848,9 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
     state.activeSceneId = desiredSceneId;
     const sceneInfo = { layoutMode, sceneId: desiredSceneId };
     try {
-      await callMediaSdk('ls_layout.SwitchMode', { layoutMode }).catch(() => {});
+      await callMediaSdk('ls_layout.SwitchMode', { layoutMode }).catch((err) =>
+        debugBridgeCatch('ensureCanvasReady.switchMode', err)
+      );
       const sc = await callMediaSdk('ls_layout.CreateScene', { sceneInfo });
       if (sc && Array.isArray(sc.canvasIds) && sc.canvasIds.length > 0) {
         if (sc.sceneId) {
@@ -3759,10 +3861,12 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
         state.usingLayoutScene = true;
         await callMediaSdk('ls_layout.SwitchScene', {
           sceneInfo: { layoutMode, sceneId: state.activeSceneId },
-        }).catch(() => {});
+        }).catch((err) => debugBridgeCatch('ensureCanvasReady.switchScene', err));
         await applyLayoutCanvasViewport(width, height);
       }
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('ensureCanvasReady.layoutSceneFallback', err);
+    }
 
     if (!state.activeCanvasId) {
       const created = await callMediaSdk('ls_canvas.CreateCanvas', { canvasInfo });
@@ -3772,18 +3876,20 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
         await callMediaSdk('ls_canvas.Select', {
           canvasId: state.activeCanvasId,
           videoModel: 0,
-        }).catch(() => {});
+        }).catch((err) => debugBridgeCatch('ensureCanvasReady.canvasSelect', err));
       }
     }
   } else if (state.usingLayoutScene) {
     if (state.lastLayoutWidth !== width || state.lastLayoutHeight !== height) {
-      await applyLayoutCanvasViewport(width, height).catch(() => {});
+      await applyLayoutCanvasViewport(width, height).catch((err) =>
+        debugBridgeCatch('ensureCanvasReady.applyLayoutViewport', err)
+      );
     }
   } else {
     await callMediaSdk('ls_canvas.SetCanvasInfo', {
       canvasId: state.activeCanvasId,
       canvasInfo,
-    }).catch(() => {});
+    }).catch((err) => debugBridgeCatch('ensureCanvasReady.setCanvasInfo', err));
   }
 }
 
@@ -3799,7 +3905,9 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
   for (const [clientId, vEntry] of entry.visualEntries || []) {
     clearGameFallbackTimer(clientId);
     clearVisualResyncTimer(vEntry.visualId);
-    await destroyEntryVisualFilters(vEntry).catch(() => {});
+    await destroyEntryVisualFilters(vEntry).catch(() => {
+      // Best-effort deferred scene visual filter cleanup.
+    });
     state.visualRuntimeState.delete(vEntry.visualId);
     if (vEntry.visualId) {
       visualIds.push(vEntry.visualId);
@@ -3809,28 +3917,38 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
     await callMediaSdk('ls_canvas.RemoveLayers', {
       canvasId: entry.canvasId,
       layerIds: visualIds,
-    }).catch(() => {});
+    }).catch(() => {
+      // Best-effort deferred scene layer detach.
+    });
     await callMediaSdk('ls_visual.Remove', {
       visualIds,
-    }).catch(() => {});
+    }).catch(() => {
+      // Best-effort deferred scene visual disposal.
+    });
   }
   if (entry.filterId && entry.canvasId) {
     await callMediaSdk('ls_canvas.RemoveFilter', {
       canvasId: entry.canvasId,
       filterId: entry.filterId,
-    }).catch(() => {});
+    }).catch(() => {
+      // Best-effort deferred scene transition filter detach.
+    });
   }
   if (entry.sceneId) {
     await callMediaSdk('ls_layout.RemoveScene', {
       sceneInfos: [{ layoutMode: entry.layoutMode, sceneId: entry.sceneId }],
-    }).catch(() => {});
+    }).catch(() => {
+      // Best-effort deferred scene removal.
+    });
   }
 }
 
 async function flushAllDeferredTransitionScenes() {
   const keys = Array.from(state.pendingTransitionCleanups.keys());
   for (const key of keys) {
-    await cleanupDeferredTransitionScene(key).catch(() => {});
+    await cleanupDeferredTransitionScene(key).catch(() => {
+      // Best-effort flush of deferred transition scenes.
+    });
   }
 }
 
@@ -3842,11 +3960,15 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
         await callMediaSdk('ls_canvas.RemoveFilter', {
           canvasId: cid,
           filterId: state.activeCanvasTransitionFilterId,
-        }).catch(() => {});
+        }).catch(() => {
+          // Best-effort transition filter detach from canvas.
+        });
       }
       await callMediaSdk('ls_canvasfilter.Remove', {
         filterId: state.activeCanvasTransitionFilterId,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort transition filter disposal.
+      });
       state.activeCanvasTransitionFilterId = null;
       state.activeCanvasTransitionType = 0;
       state.activeCanvasTransitionKey = '';
@@ -3863,7 +3985,7 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
       await callMediaSdk('ls_canvasfilter.SetCanvasFilter', {
         filterId,
         canvasFilter: payload.canvasFilter,
-      }).catch(() => {});
+      }).catch((err) => debugBridgeCatch('ensureCanvasTransitionFilter.setFilter', err));
       state.activeCanvasTransitionKey = nextKey;
     }
   } else {
@@ -3872,9 +3994,13 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
         await callMediaSdk('ls_canvas.RemoveFilter', {
           canvasId: state.activeCanvasId,
           filterId,
-        }).catch(() => {});
+        }).catch(() => {
+          // Best-effort detach before replacing transition filter.
+        });
       }
-      await callMediaSdk('ls_canvasfilter.Remove', { filterId }).catch(() => {});
+      await callMediaSdk('ls_canvasfilter.Remove', { filterId }).catch(() => {
+        // Best-effort disposal before replacing transition filter.
+      });
       state.activeCanvasTransitionFilterId = null;
     }
     const created = await callMediaSdk('ls_canvasfilter.Create', payload).catch(() => null);
@@ -3892,7 +4018,7 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
     await callMediaSdk('ls_canvas.AddFilter', {
       canvasId: cid,
       filterId,
-    }).catch(() => {});
+    }).catch((err) => debugBridgeCatch('ensureCanvasTransitionFilter.addFilter', err));
   }
   return filterId;
 }
@@ -3917,7 +4043,9 @@ async function takeMediaSdkSnapshot({
 
   try {
     if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-  } catch {}
+  } catch {
+    // Best-effort stale temp snapshot cleanup before capture.
+  }
 
   let clearWaitTimer = () => {};
   const completionPromise = new Promise((resolve, reject) => {
@@ -3962,7 +4090,9 @@ async function takeMediaSdkSnapshot({
           fs.copyFileSync(tmpPath, outputFilePath);
           try {
             fs.unlinkSync(tmpPath);
-          } catch {}
+          } catch {
+            // Best-effort temp snapshot removal after fallback copy.
+          }
         }
         return {
           ok: true,
@@ -3982,14 +4112,18 @@ async function takeMediaSdkSnapshot({
   } finally {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
+    } catch {
+      // Best-effort temp snapshot cleanup in finally.
+    }
   }
 
   // Fallback to ls_layout.CanvasToImage when targeting a full canvas
   if (targetType === 2 && state.activeCanvasId) {
     try {
       if (fs.existsSync(outputFilePath)) fs.unlinkSync(outputFilePath);
-    } catch {}
+    } catch {
+      // Best-effort removal of previous snapshot before CanvasToImage.
+    }
     try {
       await callMediaSdk(
         'ls_layout.CanvasToImage',
@@ -4026,7 +4160,9 @@ async function takeMediaSdkSnapshot({
               finalW = sz.width;
               finalH = sz.height;
             }
-          } catch {}
+          } catch (err) {
+            debugBridgeCatch('takeMediaSdkSnapshot.resize', err);
+          }
         }
         return {
           ok: true,
@@ -4036,7 +4172,9 @@ async function takeMediaSdkSnapshot({
           method: 'CanvasToImage',
         };
       }
-    } catch {}
+    } catch (err) {
+      debugBridgeCatch('takeMediaSdkSnapshot.canvasToImage', err);
+    }
   }
 
   return { ok: false, reason: 'snapshot_unavailable' };
@@ -4094,7 +4232,9 @@ async function fallbackSingleGameVisualToWindowClientWgc(clientId, entry) {
     // Re-verify the layer was not removed or replaced while we were creating the fallback visual
     const latest = state.visualLayerMap.get(clientId);
     if (!latest || latest.visualId !== oldVisualId) {
-      await callMediaSdk('ls_visual.Remove', { visualIds: [newVisualId] }).catch(() => {});
+      await callMediaSdk('ls_visual.Remove', { visualIds: [newVisualId] }).catch(() => {
+        // Best-effort disposal of superseded fallback visual.
+      });
       return false;
     }
 
@@ -4111,13 +4251,13 @@ async function fallbackSingleGameVisualToWindowClientWgc(clientId, entry) {
         await callMediaSdk('ls_canvas.AddLayers', {
           canvasId: state.activeCanvasId,
           layerIds: [newVisualId],
-        }).catch(() => {});
+        }).catch((err) => debugBridgeCatch('fallbackWgc.addLayersFallback', err));
       });
     } else {
       await callMediaSdk('ls_canvas.AddLayers', {
         canvasId: state.activeCanvasId,
         layerIds: [newVisualId],
-      }).catch(() => {});
+      }).catch((err) => debugBridgeCatch('fallbackWgc.addLayers', err));
     }
 
     entry.visualId = newVisualId;
@@ -4128,7 +4268,9 @@ async function fallbackSingleGameVisualToWindowClientWgc(clientId, entry) {
     entry.lastCropFrameKey = '';
     entry.customUniAttrApplied = false;
 
-    await refreshVisualClientCrop(entry, { waitForFrameMs: 420 }).catch(() => {});
+    await refreshVisualClientCrop(entry, { waitForFrameMs: 420 }).catch((err) =>
+      debugBridgeCatch('fallbackWgc.refreshClientCrop', err)
+    );
 
     const finalUniAttr = buildVisualUniAttrForEntry(
       entry,
@@ -4145,17 +4287,21 @@ async function fallbackSingleGameVisualToWindowClientWgc(clientId, entry) {
       .then(() => {
         recordAppliedVisualUniAttr(entry, finalUniAttr);
       })
-      .catch(() => {});
+      .catch((err) => debugBridgeCatch('fallbackWgc.setVisualUniAttr', err));
 
     clearVisualResyncTimer(oldVisualId);
 
     await callMediaSdk('ls_canvas.RemoveLayers', {
       canvasId: state.activeCanvasId,
       layerIds: [oldVisualId],
-    }).catch(() => {});
+    }).catch(() => {
+      // Best-effort detach of replaced game-hook layer.
+    });
     await callMediaSdk('ls_visual.Remove', {
       visualIds: [oldVisualId],
-    }).catch(() => {});
+    }).catch(() => {
+      // Best-effort disposal of replaced game-hook visual.
+    });
 
     clearGameFallbackTimer(clientId);
     state.visualRuntimeState.delete(oldVisualId);
@@ -4168,7 +4314,7 @@ async function fallbackSingleGameVisualToWindowClientWgc(clientId, entry) {
       await callMediaSdk('ls_layout.ResetOrder', {
         canvasInfo: layoutCanvasInfo,
         visualIds: state.activeVisualIds,
-      }).catch(() => {});
+      }).catch((err) => debugBridgeCatch('fallbackWgc.resetOrder', err));
     }
 
     sendEvent('mediasdk.layerUpdated', {
@@ -4190,12 +4336,16 @@ async function destroyEntryVisualFilters(entry) {
       await callMediaSdk('ls_visual.RemoveFilter', {
         visualId: entry.visualId,
         filterId: f.sdkFilterId,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort filter detach during visual teardown.
+      });
     }
     if (f.sdkFilterId) {
       await callMediaSdk('ls_visualfilter.Remove', {
         filterId: f.sdkFilterId,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort filter disposal during visual teardown.
+      });
     }
   }
   entry.filterMap.clear();
@@ -4223,10 +4373,14 @@ async function syncVisualFiltersForEntry(entry, rawFilters) {
       await callMediaSdk('ls_visual.RemoveFilter', {
         visualId: entry.visualId,
         filterId: prev.sdkFilterId,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort detach before replacing changed filter type.
+      });
       await callMediaSdk('ls_visualfilter.Remove', {
         filterId: prev.sdkFilterId,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort disposal before replacing changed filter type.
+      });
       entry.filterMap.delete(fid);
     }
 
@@ -4241,19 +4395,21 @@ async function syncVisualFiltersForEntry(entry, rawFilters) {
           await callMediaSdk('ls_visual.AddFilter', {
             visualId: entry.visualId,
             filterId: created.filterId,
-          }).catch(() => {});
+          }).catch((err) => debugBridgeCatch('syncVisualFilters.addFilter', err));
           entry.filterMap.set(fid, {
             sdkFilterId: created.filterId,
             filterType: built.filterType,
             signature: payloadSig,
           });
         }
-      } catch {}
+      } catch (err) {
+        debugBridgeCatch('syncVisualFilters.create', err);
+      }
     } else if (active.signature !== payloadSig) {
       await callMediaSdk('ls_visualfilter.SetVisualFilter', {
         filterId: active.sdkFilterId,
         visualFilter: built.visualFilter,
-      }).catch(() => {});
+      }).catch((err) => debugBridgeCatch('syncVisualFilters.update', err));
       active.signature = payloadSig;
     }
   }
@@ -4263,10 +4419,14 @@ async function syncVisualFiltersForEntry(entry, rawFilters) {
       await callMediaSdk('ls_visual.RemoveFilter', {
         visualId: entry.visualId,
         filterId: prev.sdkFilterId,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort detach of removed visual filter.
+      });
       await callMediaSdk('ls_visualfilter.Remove', {
         filterId: prev.sdkFilterId,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort disposal of removed visual filter.
+      });
       entry.filterMap.delete(fid);
     }
   }
@@ -4280,7 +4440,9 @@ function scheduleGameHookFallback(clientId, visualId) {
     if (!entry || entry.visualId !== visualId || entry.backend !== 'ls_game') {
       return;
     }
-    fallbackSingleGameVisualToWindowClientWgc(clientId, entry).catch(() => {});
+    fallbackSingleGameVisualToWindowClientWgc(clientId, entry).catch((err) =>
+      debugBridgeCatch('scheduleGameHookFallback', err)
+    );
   }, GAME_HOOK_FALLBACK_TIMEOUT_MS);
   if (typeof timer.unref === 'function') timer.unref();
   state.gameFallbackTimers.set(clientId, timer);
@@ -4448,7 +4610,9 @@ async function gracefulShutdown() {
       await callMediaSdk('ls_rtmp.StopStream', {
         streamIds: [state.activeRecordStreamId],
         reason: 2,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort recording stop during shutdown.
+      });
       state.activeRecordStreamId = null;
       state.isRecording = false;
     }
@@ -4456,18 +4620,24 @@ async function gracefulShutdown() {
       await callMediaSdk('ls_rtmp.StopStream', {
         streamIds: [state.activeStreamId],
         reason: 2,
-      }).catch(() => {});
+      }).catch(() => {
+        // Best-effort live stream stop during shutdown.
+      });
     }
     if (mediaClient && state.mediaSdkReady) {
       try {
         if (typeof mediaClient.NativeBridgeDisconnect === 'function') {
           mediaClient.NativeBridgeDisconnect();
         }
-      } catch {}
+      } catch {
+        // Best-effort STService disconnect during shutdown.
+      }
       try {
         mediaClient.MS_API_PreUninitialize(`pre_${Date.now()}`);
         mediaClient.MS_API_Uninitialize(0, `uninit_${Date.now()}`);
-      } catch {}
+      } catch {
+        // Best-effort MediaSDK uninitialize during shutdown.
+      }
     }
   } finally {
     setTimeout(() => app.exit(0), 100);
@@ -4477,7 +4647,9 @@ async function gracefulShutdown() {
 initTtnetBeforeReady();
 
 app.whenReady().then(async () => {
-  session.defaultSession.clearCache().catch(() => {});
+  session.defaultSession.clearCache().catch(() => {
+    // Best-effort startup HTTP cache trim on defaultSession.
+  });
   const browserSourceSession = session.fromPartition(BROWSER_SOURCE_PARTITION);
   // Deny all sensitive browser permissions (camera, mic, geolocation, clipboard, notifications, etc.)
   // for Browser Source overlays; audio/video playback does not use permission prompts.
@@ -4498,7 +4670,9 @@ app.whenReady().then(async () => {
   // One-shot read-only Webcast precheck diagnostic mode (verifies 1.41.2 version_code/sdk headers without going live)
   if (process.argv.includes('--ttl-webcast-precheck')) {
     const outFile = process.env.TTL_PRECHECK_OUT;
-    await syncSessionCookiesAcrossDomains().catch(() => {});
+    await syncSessionCookiesAcrossDomains().catch((err) =>
+      debugBridgeCatch('webcastPrecheck.syncCookies', err)
+    );
     const auth = await buildAuthStatus().catch((e) => ({ error: String(e) }));
     const createInfo = await ttFetchJson(
       'https://webcast.tiktokv.com/webcast/room/create_info/'
@@ -4584,7 +4758,9 @@ app.whenReady().then(async () => {
   // (e.g. Minecraft 854x480 -> 1920x1009 maximize or F11 fullscreen) immediately recalculate
   // MediaSDK SetVisualUniAttr scale & client clip instead of zooming into the top-left corner.
   setInterval(() => {
-    checkAllDynamicVisualsForSizeChanges({ forceRefresh: false }).catch(() => {});
+    checkAllDynamicVisualsForSizeChanges({ forceRefresh: false }).catch((err) =>
+      debugBridgeCatch('dynamicVisualWatcher', err)
+    );
   }, 1000).unref();
 
   // Lightweight auto-detection for Windows default input/output audio hot-swaps (headsets/mics)
@@ -4628,10 +4804,12 @@ app.whenReady().then(async () => {
         const wantLyrax = Boolean(existing.isLyrax);
         const inputType = chg.kind === 'speaker' ? 2 : 1;
 
-        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(
-          () => {}
-        );
-        await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {});
+        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(() => {
+          // Best-effort stop of previous default audio device before hot-swap.
+        });
+        await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {
+          // Best-effort removal of previous default audio device before hot-swap.
+        });
         state.rawAudioPeaks.delete(existing.audioId);
 
         const baseWasReq = {
@@ -4667,14 +4845,14 @@ app.whenReady().then(async () => {
           });
           await callMediaSdk('ls_audio.StartAudioCapture', {
             audioId: createdRes.audioId,
-          }).catch(() => {});
+          }).catch((err) => debugBridgeCatch('defaultAudioHotSwap.startCapture', err));
           const uniAttrUpdate = actualIsLyrax
             ? { settingParam, ansOption, agcOption, aecOption }
             : { settingParam };
           await callMediaSdk('ls_audio.SetAudioUniAttr', {
             audioId: createdRes.audioId,
             audioUniAttr: uniAttrUpdate,
-          }).catch(() => {});
+          }).catch((err) => debugBridgeCatch('defaultAudioHotSwap.setUniAttr', err));
         } else {
           state.audioChannelMap.delete(chg.clientAid);
         }
@@ -4704,7 +4882,9 @@ app.whenReady().then(async () => {
       try {
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
         if (pkg && typeof pkg.version === 'string') pkgVersion = pkg.version.trim();
-      } catch (_) {}
+      } catch (err) {
+        debugBridgeCatch('bridgeReady.readPackageJson', err);
+      }
       const runtimeVersion = pkgVersion || app.getVersion();
       sendEvent('bridge.ready', {
         version: runtimeVersion,

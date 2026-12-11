@@ -219,19 +219,29 @@ pub struct RangeBatch {
     pub file_indices: Vec<usize>,
 }
 
-/// Validates that a URL is HTTPS and belongs to an official TikTok / ByteDance release domain.
+/// Validates that a URL is HTTPS, has a non-empty path, and belongs to an official TikTok / ByteDance release domain.
 pub fn is_allowed_tiktok_release_url(url: &str) -> bool {
     let trimmed = url.trim();
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port
+    let Some(slash_idx) = rest.find('/') else {
+        return false;
+    };
+    let authority = &rest[..slash_idx];
+    if authority.contains('?') || authority.contains('#') || authority.contains('@') {
+        return false;
+    }
+    let path = &rest[slash_idx..];
+    if path.len() <= 1 {
+        return false;
+    }
+    let host = authority
         .split(':')
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if host.is_empty() || host.contains('@') {
+    if host.is_empty() {
         return false;
     }
     ALLOWED_DOWNLOAD_HOST_SUFFIXES
@@ -2758,5 +2768,75 @@ mod tests {
         )])
         .expect_err("payload without binaries must fail closed");
         assert!(empty_err.contains("no .exe/.dll"), "{empty_err}");
+    }
+
+    #[test]
+    fn engine_updater_failure_paths_reject_corrupt_manifest_spoofed_host_and_truncated_archive() {
+        // 1. Host allowlist & pre-download guard refuse spoofed / non-allowlisted hosts
+        for bad_url in [
+            "https://www.tiktok.com.evil.example/release.exe",
+            "https://evil-tiktok.com/release.exe",
+            "https://evil.example?bypass=.tiktok.com/release.exe",
+            "https://evil.example#bypass=.tiktok.com/release.exe",
+            "https://www.tiktok.com@evil.example/release.exe",
+            "https://127.0.0.1/release.exe",
+            "http://www.tiktok.com/release.exe",
+            "https://www.tiktok.com",
+            "https://www.tiktok.com/",
+            "ftp://www.tiktok.com/release.exe",
+        ] {
+            assert!(
+                !is_allowed_tiktok_release_url(bad_url),
+                "expected untrusted URL to be rejected: {bad_url}"
+            );
+        }
+        let spoofed_rel = EngineReleaseInfo {
+            version: "1.41.2".into(),
+            url: "https://www.tiktok.com.evil.example/tiktok.exe".into(),
+            md5: "00000000000000000000000000000000".into(),
+            pack_size_mb: 800,
+        };
+        let cancel = AtomicBool::new(false);
+        let host_err =
+            install_or_update_engine_from_cdn(Path::new("."), &spoofed_rel, &cancel, |_| {})
+                .expect_err("spoofed CDN host must be refused before any network request");
+        assert!(
+            host_err.contains("Refused non-TikTok release URL"),
+            "{host_err}"
+        );
+
+        // 2. Malformed / disabled / incomplete settings JSON must fail closed
+        assert!(parse_tiktok_settings_release("not json {{{").is_err());
+        assert!(parse_tiktok_settings_release(r#"{"data":{"settings":{}}}"#).is_err());
+        assert!(
+            parse_tiktok_settings_release(
+                r#"{"data":{"settings":{"live_studio_downloader_windows":{"enable":false,"url":"https://www.tiktok.com/a.exe","version":"1.41.2"}}}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_tiktok_settings_release(
+                r#"{"data":{"settings":{"live_studio_downloader_windows":{"enable":true,"url":"","version":"1.41.2"}}}}"#
+            )
+            .is_err()
+        );
+
+        // 3. Corrupted / truncated NSIS archive & manifest headers fail closed
+        assert!(find_nsis_firstheader(b"too short").is_err());
+        assert!(find_nsis_firstheader(&vec![0xAA; 4096]).is_err());
+        assert!(inflate_raw_deflate(&[0xFF, 0xFF, 0x00, 0x01]).is_err());
+        assert!(parse_nsis_engine_manifest(&[0u8; 16], 1024, 4096, 512).is_err());
+        assert!(parse_nsis_engine_manifest(&vec![0u8; 512], 1024, 4096, 512).is_err());
+        // Truncated NSIS block header (< 4 bytes remaining) fails closed
+        assert!(extract_and_verify_nsis_entry(&[0x01, 0x02], 0, 10, "a.dll").is_err());
+        // Corrupt compressed NSIS block payload fails deflate cleanly
+        let bad_deflate_hdr = (6u32 | 0x8000_0000).to_le_bytes();
+        let mut corrupt_comp = Vec::new();
+        corrupt_comp.extend_from_slice(&bad_deflate_hdr);
+        corrupt_comp.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA]);
+        assert!(
+            extract_and_verify_nsis_entry(&corrupt_comp, 0, corrupt_comp.len() as u64, "bad.dll")
+                .is_err()
+        );
     }
 }

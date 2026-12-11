@@ -1,5 +1,104 @@
 use super::*;
 
+struct BrowserSourceInput<'a> {
+    id: String,
+    name: &'a str,
+    raw_url: &'a str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    muted: bool,
+    custom_css: &'a str,
+    canvas_w: f32,
+    canvas_h: f32,
+}
+
+fn build_browser_source_layer(input: BrowserSourceInput<'_>) -> Option<ObsLayer> {
+    let url = input.raw_url.trim().to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let bw = input.width.clamp(160, 1920) as f32;
+    let bh = input.height.clamp(90, 1920) as f32;
+    let bfps = input.fps.clamp(5, 30);
+    let fit_w = bw.min(input.canvas_w);
+    let fit_h = bh.min(input.canvas_h);
+    Some(ObsLayer {
+        id: input.id,
+        name: if input.name.trim().is_empty() {
+            "Browser".into()
+        } else {
+            input.name.trim().into()
+        },
+        kind: LayerKind::Browser,
+        source_key: url.clone(),
+        // Never persist an absolute frame path for Browser layers;
+        // preview resolves `_latest.png` from `layer.id` + `userdata_dir()`.
+        image_path: String::new(),
+        payload: json!({
+            "url": url,
+            "muted": input.muted,
+            "customCss": input.custom_css.trim(),
+            "autoFitBounds": true,
+        }),
+        width: fit_w,
+        height: fit_h,
+        x: ((input.canvas_w - fit_w) * 0.5).round(),
+        y: ((input.canvas_h - fit_h) * 0.5).round(),
+        source_width: bw,
+        source_height: bh,
+        camera_fps: bfps as i32,
+        show_cursor: false,
+        force_winrt: false,
+        ..ObsLayer::default()
+    })
+}
+
+struct AlertBoxLayerInput<'a> {
+    id: String,
+    name: &'a str,
+    show_follow: bool,
+    show_gift: bool,
+    show_share: bool,
+    duration_sec: f32,
+    light_card: bool,
+    canvas_w: f32,
+    canvas_h: f32,
+}
+
+fn build_alert_box_layer(input: AlertBoxLayerInput<'_>) -> ObsLayer {
+    let w = (ALERT_BOX_DEFAULT_W as f32 * 0.85)
+        .round()
+        .min(input.canvas_w);
+    let h = (ALERT_BOX_DEFAULT_H as f32 * 0.85)
+        .round()
+        .min(input.canvas_h);
+    ObsLayer {
+        id: input.id,
+        name: if input.name.trim().is_empty() {
+            "Alert Box".into()
+        } else {
+            input.name.trim().into()
+        },
+        kind: LayerKind::AlertBox,
+        width: w,
+        height: h,
+        x: ((input.canvas_w - w) * 0.5).round(),
+        y: (input.canvas_h * 0.08).round(),
+        source_width: ALERT_BOX_DEFAULT_W as f32,
+        source_height: ALERT_BOX_DEFAULT_H as f32,
+        show_cursor: false,
+        force_winrt: false,
+        alert_show_follow: input.show_follow,
+        alert_show_gift: input.show_gift,
+        alert_show_share: input.show_share,
+        alert_duration_sec: input.duration_sec.clamp(2.0, 15.0),
+        alert_light_card: input.light_card,
+        alert_preview_always: false,
+        ..ObsLayer::default()
+    }
+}
+
 impl StudioLiteApp {
     pub(super) fn ui_modals(&mut self, ctx: &egui::Context) {
         self.ui_modal_account_and_qr(ctx);
@@ -555,43 +654,19 @@ impl StudioLiteApp {
             let ch = self.profile.height as f32;
             match self.add_source_kind {
                 LayerKind::Browser => {
-                    let url = self.add_source_browser_url.trim().to_string();
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        let bw = self.add_source_browser_w.clamp(160, 1920) as f32;
-                        let bh = self.add_source_browser_h.clamp(90, 1920) as f32;
-                        let bfps = self.add_source_browser_fps.clamp(5, 30);
-                        let id = next_unique_id("browser");
-                        let fit_w = bw.min(cw);
-                        let fit_h = bh.min(ch);
-                        let layer = ObsLayer {
-                            id: id.clone(),
-                            name: if self.add_source_name.trim().is_empty() {
-                                "Browser".into()
-                            } else {
-                                self.add_source_name.trim().into()
-                            },
-                            kind: LayerKind::Browser,
-                            source_key: url.clone(),
-                            // Never persist an absolute frame path for Browser layers;
-                            // preview resolves `_latest.png` from `layer.id` + `userdata_dir()`.
-                            image_path: String::new(),
-                            payload: json!({
-                                "url": url,
-                                "muted": self.add_source_browser_muted,
-                                "customCss": self.add_source_browser_css.trim(),
-                                "autoFitBounds": true,
-                            }),
-                            width: fit_w,
-                            height: fit_h,
-                            x: ((cw - fit_w) * 0.5).round(),
-                            y: ((ch - fit_h) * 0.5).round(),
-                            source_width: bw,
-                            source_height: bh,
-                            camera_fps: bfps as i32,
-                            show_cursor: false,
-                            force_winrt: false,
-                            ..ObsLayer::default()
-                        };
+                    let id = next_unique_id("browser");
+                    if let Some(layer) = build_browser_source_layer(BrowserSourceInput {
+                        id: id.clone(),
+                        name: &self.add_source_name,
+                        raw_url: &self.add_source_browser_url,
+                        width: self.add_source_browser_w,
+                        height: self.add_source_browser_h,
+                        fps: self.add_source_browser_fps,
+                        muted: self.add_source_browser_muted,
+                        custom_css: &self.add_source_browser_css,
+                        canvas_w: cw,
+                        canvas_h: ch,
+                    }) {
                         self.active_scene_mut().layers.push(layer);
                         self.selected_layer_id = Some(id);
                         self.mark_scene_dirty();
@@ -600,32 +675,17 @@ impl StudioLiteApp {
                 }
                 LayerKind::AlertBox => {
                     let id = next_unique_id("alert");
-                    let w = (ALERT_BOX_DEFAULT_W as f32 * 0.85).round().min(cw);
-                    let h = (ALERT_BOX_DEFAULT_H as f32 * 0.85).round().min(ch);
-                    let layer = ObsLayer {
+                    let layer = build_alert_box_layer(AlertBoxLayerInput {
                         id: id.clone(),
-                        name: if self.add_source_name.trim().is_empty() {
-                            "Alert Box".into()
-                        } else {
-                            self.add_source_name.trim().into()
-                        },
-                        kind: LayerKind::AlertBox,
-                        width: w,
-                        height: h,
-                        x: ((cw - w) * 0.5).round(),
-                        y: (ch * 0.08).round(),
-                        source_width: ALERT_BOX_DEFAULT_W as f32,
-                        source_height: ALERT_BOX_DEFAULT_H as f32,
-                        show_cursor: false,
-                        force_winrt: false,
-                        alert_show_follow: self.add_source_alert_follow,
-                        alert_show_gift: self.add_source_alert_gift,
-                        alert_show_share: self.add_source_alert_share,
-                        alert_duration_sec: self.add_source_alert_duration.clamp(2.0, 15.0),
-                        alert_light_card: self.add_source_alert_light,
-                        alert_preview_always: false,
-                        ..ObsLayer::default()
-                    };
+                        name: &self.add_source_name,
+                        show_follow: self.add_source_alert_follow,
+                        show_gift: self.add_source_alert_gift,
+                        show_share: self.add_source_alert_share,
+                        duration_sec: self.add_source_alert_duration,
+                        light_card: self.add_source_alert_light,
+                        canvas_w: cw,
+                        canvas_h: ch,
+                    });
                     self.active_scene_mut().layers.push(layer);
                     self.regenerate_generated_layer_asset(&id);
                     self.selected_layer_id = Some(id);
@@ -4316,5 +4376,96 @@ impl StudioLiteApp {
             self.capturing_hotkey = None;
         }
         self.show_settings_modal = open;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_source_layer_builder_validates_url_clamps_bounds_and_keeps_image_path_empty() {
+        assert!(
+            build_browser_source_layer(BrowserSourceInput {
+                id: "b1".into(),
+                name: "",
+                raw_url: "javascript:alert(1)",
+                width: 800,
+                height: 600,
+                fps: 30,
+                muted: false,
+                custom_css: "",
+                canvas_w: 1920.0,
+                canvas_h: 1080.0,
+            })
+            .is_none()
+        );
+        assert!(
+            build_browser_source_layer(BrowserSourceInput {
+                id: "b2".into(),
+                name: "",
+                raw_url: "file:///C:/Windows/win.ini",
+                width: 800,
+                height: 600,
+                fps: 30,
+                muted: false,
+                custom_css: "",
+                canvas_w: 1920.0,
+                canvas_h: 1080.0,
+            })
+            .is_none()
+        );
+
+        let portrait = build_browser_source_layer(BrowserSourceInput {
+            id: "browser_99".into(),
+            name: "  ",
+            raw_url: "  https://sociabuzz.com/pro/tribe/alert1  ",
+            width: 5000,
+            height: 5000,
+            fps: 120,
+            muted: true,
+            custom_css: " body { margin: 0; } ",
+            canvas_w: 1080.0,
+            canvas_h: 1920.0,
+        })
+        .expect("https browser layer");
+        assert_eq!(portrait.name, "Browser");
+        assert_eq!(
+            portrait.source_key,
+            "https://sociabuzz.com/pro/tribe/alert1"
+        );
+        assert!(portrait.image_path.is_empty());
+        assert_eq!(portrait.source_width, 1920.0);
+        assert_eq!(portrait.source_height, 1920.0);
+        assert_eq!(portrait.width, 1080.0);
+        assert_eq!(portrait.height, 1920.0);
+        assert_eq!(portrait.camera_fps, 30);
+        assert_eq!(portrait.payload["muted"], Value::Bool(true));
+        assert_eq!(portrait.payload["customCss"], "body { margin: 0; }");
+        assert_eq!(portrait.payload["autoFitBounds"], Value::Bool(true));
+    }
+
+    #[test]
+    fn alert_box_layer_builder_clamps_duration_and_centers_horizontally() {
+        let layer = build_alert_box_layer(AlertBoxLayerInput {
+            id: "alert_1".into(),
+            name: " ",
+            show_follow: true,
+            show_gift: true,
+            show_share: false,
+            duration_sec: 99.0,
+            light_card: true,
+            canvas_w: 1920.0,
+            canvas_h: 1080.0,
+        });
+        assert_eq!(layer.name, "Alert Box");
+        assert_eq!(layer.kind, LayerKind::AlertBox);
+        assert_eq!(layer.alert_duration_sec, 15.0);
+        assert!(layer.alert_show_follow);
+        assert!(layer.alert_show_gift);
+        assert!(!layer.alert_show_share);
+        assert!(layer.alert_light_card);
+        assert!(!layer.alert_preview_always);
+        assert_eq!(layer.x, ((1920.0 - layer.width) * 0.5).round());
     }
 }

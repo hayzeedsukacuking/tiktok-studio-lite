@@ -29,6 +29,62 @@ pub(super) fn render_qr_texture(ctx: &egui::Context, content: &str) -> Option<Te
     Some(ctx.load_texture("tiktok_login_qr", img, TextureOptions::NEAREST))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedQrPayload {
+    token: String,
+    client_secret: String,
+    qr_url: String,
+    qr_png_base64: String,
+}
+
+fn parse_qr_response_payload(res: &Value) -> Option<ParsedQrPayload> {
+    let data = &res["data"];
+    let token = data["token"].as_str().unwrap_or("").trim().to_string();
+    let client_secret = data["clientSecret"].as_str().unwrap_or("").to_string();
+    let qr_url = data["qrcode_index_url"].as_str().unwrap_or("").to_string();
+    let qr_png_base64 = data["qrPngBase64"]
+        .as_str()
+        .or_else(|| data["qrcode"].as_str().filter(|s| !s.starts_with("http")))
+        .unwrap_or("")
+        .to_string();
+    if token.is_empty() || (qr_url.is_empty() && qr_png_base64.is_empty()) {
+        None
+    } else {
+        Some(ParsedQrPayload {
+            token,
+            client_secret,
+            qr_url,
+            qr_png_base64,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAuthFields {
+    logged_in: bool,
+    uid: String,
+    nickname: String,
+    avatar_url: String,
+}
+
+fn parse_auth_status_fields(auth: &Value) -> ParsedAuthFields {
+    let logged_in = auth["loggedIn"].as_bool().unwrap_or(false);
+    if !logged_in {
+        return ParsedAuthFields {
+            logged_in: false,
+            uid: String::new(),
+            nickname: String::new(),
+            avatar_url: String::new(),
+        };
+    }
+    ParsedAuthFields {
+        logged_in: true,
+        uid: auth["uid"].as_str().unwrap_or("").trim().to_string(),
+        nickname: auth["nickname"].as_str().unwrap_or("").trim().to_string(),
+        avatar_url: auth["avatarUrl"].as_str().unwrap_or("").trim().to_string(),
+    }
+}
+
 impl StudioLiteApp {
     pub(super) fn import_original_session(&mut self) {
         let own_pid = self.bridge.as_ref().map_or(0, |b| b.child_pid());
@@ -90,30 +146,21 @@ impl StudioLiteApp {
         let tx = self.tx.clone();
         thread::spawn(move || {
             match client.call("auth.getQrCode", json!({}), Duration::from_secs(18)) {
-                Ok(res) => {
-                    let data = &res["data"];
-                    let token = data["token"].as_str().unwrap_or("").to_string();
-                    let client_secret = data["clientSecret"].as_str().unwrap_or("").to_string();
-                    let qr_url = data["qrcode_index_url"].as_str().unwrap_or("").to_string();
-                    let qr_png_base64 = data["qrPngBase64"]
-                        .as_str()
-                        .or_else(|| data["qrcode"].as_str().filter(|s| !s.starts_with("http")))
-                        .unwrap_or("")
-                        .to_string();
-
-                    if token.is_empty() || (qr_url.is_empty() && qr_png_base64.is_empty()) {
+                Ok(res) => match parse_qr_response_payload(&res) {
+                    Some(parsed) => {
+                        let _ = tx.send(WorkerMsg::QrReady {
+                            qr_url: parsed.qr_url,
+                            qr_png_base64: parsed.qr_png_base64,
+                            token: parsed.token,
+                            client_secret: parsed.client_secret,
+                        });
+                    }
+                    None => {
                         let _ = tx.send(WorkerMsg::Error(
                             "QR code unavailable. Try Browser Login or Import Session.".into(),
                         ));
-                    } else {
-                        let _ = tx.send(WorkerMsg::QrReady {
-                            qr_url,
-                            qr_png_base64,
-                            token,
-                            client_secret,
-                        });
                     }
-                }
+                },
                 Err(e) => {
                     let _ = tx.send(WorkerMsg::Error(format!("QR request failed: {e}")));
                 }
@@ -191,23 +238,20 @@ impl StudioLiteApp {
     }
 
     pub(super) fn apply_auth_json(&mut self, auth: &Value) {
-        let is_logged = auth["loggedIn"].as_bool().unwrap_or(false);
-        self.logged_in = is_logged;
-        if is_logged {
-            let new_uid = auth["uid"].as_str().unwrap_or("").trim().to_string();
-            let new_nick = auth["nickname"].as_str().unwrap_or("").trim().to_string();
-            let new_avatar = auth["avatarUrl"].as_str().unwrap_or("").trim().to_string();
-            if !new_uid.is_empty() {
-                self.uid = new_uid;
+        let parsed = parse_auth_status_fields(auth);
+        self.logged_in = parsed.logged_in;
+        if parsed.logged_in {
+            if !parsed.uid.is_empty() {
+                self.uid = parsed.uid;
             }
-            if !new_nick.is_empty() {
-                self.nickname = new_nick;
+            if !parsed.nickname.is_empty() {
+                self.nickname = parsed.nickname;
             }
-            if !new_avatar.is_empty() {
-                self.host_avatar_url = new_avatar.clone();
+            if !parsed.avatar_url.is_empty() {
+                self.host_avatar_url = parsed.avatar_url.clone();
                 for item in &mut self.live_feed.items {
                     if item.kind == LiveFeedKind::HostChat && item.avatar_url.is_empty() {
-                        item.avatar_url = new_avatar.clone();
+                        item.avatar_url = parsed.avatar_url.clone();
                     }
                 }
             }
@@ -349,5 +393,67 @@ impl StudioLiteApp {
             },
         );
         self.show_account_modal = open;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_qr_response_payload_handles_index_url_base64_fallback_and_rejects_incomplete() {
+        let with_url = json!({
+            "data": {
+                "token": "tok_123",
+                "clientSecret": "sec_abc",
+                "qrcode_index_url": "https://www.tiktok.com/qr?token=tok_123",
+                "qrcode": "https://ignored-when-http"
+            }
+        });
+        let p = parse_qr_response_payload(&with_url).expect("valid qr url");
+        assert_eq!(p.token, "tok_123");
+        assert_eq!(p.client_secret, "sec_abc");
+        assert_eq!(p.qr_url, "https://www.tiktok.com/qr?token=tok_123");
+        assert!(p.qr_png_base64.is_empty());
+
+        let with_b64 = json!({
+            "data": {
+                "token": "tok_456",
+                "qrcode": "iVBORw0KGgoAAAANSUhEUg=="
+            }
+        });
+        let p2 = parse_qr_response_payload(&with_b64).expect("valid qr base64 fallback");
+        assert_eq!(p2.qr_png_base64, "iVBORw0KGgoAAAANSUhEUg==");
+
+        assert!(parse_qr_response_payload(&json!({ "data": { "token": "" } })).is_none());
+        assert!(
+            parse_qr_response_payload(
+                &json!({ "data": { "token": "t", "qrcode": "http://only-link" } })
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_auth_status_fields_trims_signed_in_and_clears_signed_out() {
+        let signed_in = parse_auth_status_fields(&json!({
+            "loggedIn": true,
+            "uid": "  7012345  ",
+            "nickname": "  hayzeed ",
+            "avatarUrl": " https://p16-sign.tiktokcdn.com/a.jpg "
+        }));
+        assert!(signed_in.logged_in);
+        assert_eq!(signed_in.uid, "7012345");
+        assert_eq!(signed_in.nickname, "hayzeed");
+        assert_eq!(signed_in.avatar_url, "https://p16-sign.tiktokcdn.com/a.jpg");
+
+        let signed_out = parse_auth_status_fields(&json!({
+            "loggedIn": false,
+            "uid": "stale_uid",
+            "nickname": "stale_name"
+        }));
+        assert!(!signed_out.logged_in);
+        assert!(signed_out.uid.is_empty());
+        assert!(signed_out.nickname.is_empty());
     }
 }

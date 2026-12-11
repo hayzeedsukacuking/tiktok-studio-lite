@@ -83,18 +83,17 @@ mod settings;
 mod state;
 mod studio_mode;
 
-#[allow(unused_imports)]
-use docks::*;
-#[allow(unused_imports)]
-use hotkeys::*;
-#[allow(unused_imports)]
-use login::*;
+pub(crate) use docks::configure_studio_theme;
+use docks::{
+    dock_button, layer_menu_items, modal_footer_sep, modal_primary_button, modal_secondary_button,
+    paint_count_pill, paint_keyboard_focus_ring, paint_status_pill, show_studio_modal,
+    text_input_focused,
+};
+use login::render_qr_texture;
 use state::*;
 pub(crate) use state::{
     APP_WINDOW_TITLE, StudioLiteApp, resolve_project_root, run_headless_self_check,
 };
-#[allow(unused_imports)]
-use studio_mode::*;
 
 impl eframe::App for StudioLiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

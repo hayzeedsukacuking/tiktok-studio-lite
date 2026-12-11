@@ -1226,7 +1226,7 @@ mod tests {
 
     #[test]
     fn sanitize_browser_layer_id_matches_js_vectors_and_builds_latest_path() {
-        // Identical vectors are asserted in `bridge/test/bridge_protocol.test.js`
+        // Identical vectors are asserted in `bridge/test/browser.test.js`
         // against `sanitizeBrowserLayerId` in `bridge/app/protocol_core.js`.
         let astral_long = "🔥".repeat(52);
         let underscores_48 = "_".repeat(48);

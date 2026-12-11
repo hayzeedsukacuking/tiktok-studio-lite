@@ -3118,3 +3118,75 @@ impl StudioLiteApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_unique_id_generates_distinct_prefixed_identifiers() {
+        let a = next_unique_id("browser");
+        let b = next_unique_id("browser");
+        assert!(a.starts_with("browser_"));
+        assert!(b.starts_with("browser_"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn load_saved_profile_handles_missing_file_bom_json_and_empty_scenes() {
+        let base = std::env::temp_dir().join(format!(
+            "ttl_state_profile_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Missing file -> fresh default profile with migrated audio channels
+        let (fresh, existed) = load_saved_profile(&base);
+        assert!(!existed);
+        assert!(fresh.audio_default_migrated);
+        assert!(!fresh.scenes.is_empty());
+
+        // UTF-8 BOM + empty scenes list -> recovers at least one scene cleanly
+        let empty_scenes_prof = ObsProfile {
+            width: 1080,
+            height: 1920,
+            is_portrait: true,
+            scenes: Vec::new(),
+            ..ObsProfile::default()
+        };
+        save_profile_to_disk(&base, &empty_scenes_prof);
+        let prof_path = profile_file_path(&base);
+        let saved_raw = std::fs::read_to_string(&prof_path).unwrap();
+        std::fs::write(&prof_path, format!("\u{feff}{saved_raw}")).unwrap();
+        let (loaded, existed2) = load_saved_profile(&base);
+        assert!(existed2);
+        assert_eq!(loaded.width, 1080);
+        assert_eq!(loaded.height, 1920);
+        assert!(loaded.is_portrait);
+        assert_eq!(loaded.scenes.len(), 1);
+        assert_eq!(loaded.scenes[0].id, "scene_1");
+
+        // Legacy profile with persisted Browser `image_path` clears it on load
+        let legacy_browser_prof = ObsProfile {
+            scenes: vec![ObsScene {
+                id: "s1".into(),
+                name: "Main".into(),
+                layers: vec![ObsLayer {
+                    id: "browser_1".into(),
+                    kind: LayerKind::Browser,
+                    image_path: r"C:\old\browser_browser_1_latest.png".into(),
+                    ..ObsLayer::default()
+                }],
+            }],
+            ..ObsProfile::default()
+        };
+        save_profile_to_disk(&base, &legacy_browser_prof);
+        let (loaded_legacy, existed3) = load_saved_profile(&base);
+        assert!(existed3);
+        assert!(loaded_legacy.scenes[0].layers[0].image_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

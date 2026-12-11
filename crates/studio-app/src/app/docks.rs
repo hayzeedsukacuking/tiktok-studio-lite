@@ -226,20 +226,18 @@ pub(super) fn modal_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Re
     )
 }
 
-pub(super) struct LiveFeedCardPalette {
+struct LiveFeedCardPalette {
     ribbon_top: Color32,
     ribbon_bot: Color32,
     ribbon_tail: Color32,
     frame_outer: Color32,
     frame_corner_dark: Color32,
-    #[allow(dead_code)]
-    ornament: Color32,
     avatar_bg: Color32,
     avatar_fg: Color32,
     role_tag: Option<&'static str>,
 }
 
-pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> LiveFeedCardPalette {
+fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> LiveFeedCardPalette {
     match item.kind {
         LiveFeedKind::Follow => LiveFeedCardPalette {
             ribbon_top: Color32::from_rgb(146, 212, 34),
@@ -247,7 +245,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(62, 104, 8),
             frame_outer: Color32::from_rgb(118, 178, 20),
             frame_corner_dark: Color32::from_rgb(76, 122, 12),
-            ornament: Color32::from_rgb(140, 208, 32),
             avatar_bg: Color32::from_rgb(28, 48, 20),
             avatar_fg: Color32::from_rgb(224, 252, 168),
             role_tag: Some("FOLLOW"),
@@ -258,7 +255,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(132, 16, 48),
             frame_outer: Color32::from_rgb(218, 44, 88),
             frame_corner_dark: Color32::from_rgb(148, 22, 58),
-            ornament: Color32::from_rgb(251, 113, 133),
             avatar_bg: Color32::from_rgb(56, 20, 34),
             avatar_fg: Color32::from_rgb(255, 214, 224),
             role_tag: Some("LIKE"),
@@ -269,7 +265,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(20, 62, 88),
             frame_outer: Color32::from_rgb(46, 118, 154),
             frame_corner_dark: Color32::from_rgb(26, 74, 102),
-            ornament: Color32::from_rgb(94, 194, 232),
             avatar_bg: Color32::from_rgb(18, 38, 52),
             avatar_fg: Color32::from_rgb(186, 234, 252),
             role_tag: Some("JOIN"),
@@ -280,7 +275,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(64, 102, 8),
             frame_outer: Color32::from_rgb(112, 168, 18),
             frame_corner_dark: Color32::from_rgb(76, 118, 12),
-            ornament: Color32::from_rgb(122, 184, 24),
             avatar_bg: Color32::from_rgb(30, 48, 22),
             avatar_fg: Color32::from_rgb(217, 249, 157),
             role_tag: None,
@@ -291,7 +285,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(124, 70, 6),
             frame_outer: Color32::from_rgb(198, 124, 16),
             frame_corner_dark: Color32::from_rgb(138, 82, 10),
-            ornament: Color32::from_rgb(245, 168, 24),
             avatar_bg: Color32::from_rgb(54, 34, 14),
             avatar_fg: Color32::from_rgb(254, 240, 138),
             role_tag: None,
@@ -302,7 +295,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(12, 82, 106),
             frame_outer: Color32::from_rgb(26, 142, 174),
             frame_corner_dark: Color32::from_rgb(16, 94, 120),
-            ornament: Color32::from_rgb(56, 189, 248),
             avatar_bg: Color32::from_rgb(16, 42, 56),
             avatar_fg: Color32::from_rgb(186, 230, 253),
             role_tag: Some("SHARE"),
@@ -313,7 +305,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(66, 28, 148),
             frame_outer: Color32::from_rgb(124, 68, 232),
             frame_corner_dark: Color32::from_rgb(80, 38, 168),
-            ornament: Color32::from_rgb(167, 139, 250),
             avatar_bg: Color32::from_rgb(38, 22, 68),
             avatar_fg: Color32::from_rgb(233, 213, 255),
             role_tag: Some("SUB"),
@@ -324,7 +315,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(134, 14, 42),
             frame_outer: Color32::from_rgb(225, 34, 76),
             frame_corner_dark: Color32::from_rgb(154, 18, 50),
-            ornament: Color32::from_rgb(251, 113, 133),
             avatar_bg: Color32::from_rgb(58, 18, 32),
             avatar_fg: Color32::from_rgb(255, 228, 230),
             role_tag: Some("HOST"),
@@ -335,7 +325,6 @@ pub(super) fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> L
             ribbon_tail: Color32::from_rgb(30, 33, 38),
             frame_outer: Color32::from_rgb(64, 67, 74),
             frame_corner_dark: Color32::from_rgb(44, 46, 52),
-            ornament: Color32::from_rgb(96, 102, 114),
             avatar_bg: Color32::from_rgb(42, 47, 58),
             avatar_fg: Color32::from_rgb(226, 232, 240),
             role_tag: None,
@@ -437,7 +426,7 @@ pub(super) fn paint_faceted_gem_heart(painter: &egui::Painter, center: Pos2, r: 
     );
 }
 
-pub(super) fn paint_tactical_avatar_frame(
+fn paint_tactical_avatar_frame(
     painter: &egui::Painter,
     av_rect: Rect,
     _pin_top_y: f32,

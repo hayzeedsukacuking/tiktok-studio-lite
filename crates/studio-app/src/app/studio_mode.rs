@@ -2562,3 +2562,38 @@ impl StudioLiteApp {
             });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friendly_user_error_redacts_internal_pipes_and_os_error_codes() {
+        assert_eq!(
+            friendly_user_error(
+                r"Timed out connecting to Named Pipe \\.\pipe\ttl_res_abc123: The system cannot find the file specified. (os error 2)"
+            ),
+            "Streaming engine failed to connect. Please restart the app."
+        );
+        assert_eq!(
+            friendly_user_error("Bridge process disconnected unexpectedly"),
+            "Streaming engine failed to connect. Please restart the app."
+        );
+        assert_eq!(
+            friendly_user_error("RPC call timed out after 15s"),
+            "Request timed out. Please try again."
+        );
+        assert_eq!(
+            friendly_user_error("Failed reading config (os error 5)"),
+            "Failed reading config"
+        );
+        assert_eq!(
+            friendly_user_error("   "),
+            "Something went wrong. Please try again."
+        );
+        assert_eq!(
+            friendly_user_error("Add a visible source before recording."),
+            "Add a visible source before recording."
+        );
+    }
+}

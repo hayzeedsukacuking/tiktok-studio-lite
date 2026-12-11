@@ -65,7 +65,7 @@ jobs:
 
       - name: Bridge Node tests
         working-directory: bridge
-        run: node --test test/bridge_protocol.test.js
+        run: node --test
 
       - name: Reference JS tests
         working-directory: reference-js
