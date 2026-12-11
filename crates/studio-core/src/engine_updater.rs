@@ -1618,18 +1618,9 @@ pub fn install_mobile_casting_from_cdn(
         }
     }
 
-    // All Mobile Casting files passed NSIS size + MD5 verification; now commit them into `.runtime`.
-    for (rel_path, file_bytes) in verified_files {
-        let dst = runtime_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
-        }
-        // If a DLL is already present and locked by the running bridge, keep the existing copy
-        if std::fs::write(&dst, &file_bytes).is_err() && !dst.is_file() {
-            return Err(format!("Failed writing {}", dst.display()));
-        }
-    }
+    // All Mobile Casting files passed NSIS size + MD5 verification; commit atomically via `*.tmp`
+    // and verify MD5 of any locked existing DLL before allowing it to stay.
+    commit_verified_mobile_cast_files(&runtime_dir, &verified_files, &md5_manifest)?;
 
     let marker = serde_json::to_string_pretty(&json!({
         "version": release.version,
@@ -1648,6 +1639,108 @@ pub fn install_mobile_casting_from_cdn(
         files_total,
     });
     Ok(files_done)
+}
+
+/// Commits verified Mobile Casting files atomically into `runtime_dir`:
+/// 1. Writes every file to `<dst>.tmp` first (RAII guard cleans up all `.tmp` files on error).
+/// 2. Pre-checks every existing target file: if a file is locked by the running bridge/stream,
+///    reads the on-disk file and verifies its MD5 against `md5_manifest`.
+///    - Matching MD5 -> keep existing locked file untouched.
+///    - Mismatched or unreadable -> fail closed BEFORE renaming any file, instructing the user
+///      to stop the stream/bridge first.
+/// 3. Renames every staged `.tmp` file into place so a mid-loop failure never leaves a mixed
+///    set of old and new files.
+pub fn commit_verified_mobile_cast_files(
+    runtime_dir: &Path,
+    verified_files: &[(String, Vec<u8>)],
+    md5_manifest: &Md5Manifest,
+) -> Result<(), String> {
+    struct TempFilesGuard(Vec<PathBuf>);
+    impl Drop for TempFilesGuard {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                if p.exists() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    let mut staged: Vec<(&str, PathBuf, PathBuf, bool)> = Vec::with_capacity(verified_files.len());
+    let mut tmp_guard = TempFilesGuard(Vec::with_capacity(verified_files.len()));
+
+    // Phase 1: pre-check locked existing files & write all new payloads to `*.tmp`
+    for (rel_path, file_bytes) in verified_files {
+        let dst = runtime_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+        }
+
+        let mut skip_locked_valid = false;
+        if dst.is_file() {
+            // Probe whether the existing file is locked by the running bridge/stream
+            if std::fs::OpenOptions::new().write(true).open(&dst).is_err() {
+                let existing = std::fs::read(&dst).map_err(|e| {
+                    format!(
+                        "File '{rel_path}' is locked by the running bridge/stream and could not be read ({e}). Stop the stream and close TikTok LIVE Studio Lite before updating Mobile Casting."
+                    )
+                })?;
+                md5_manifest.verify_file_bytes(rel_path, &existing).map_err(|_| {
+                    format!(
+                        "File '{rel_path}' is locked by the running bridge/stream and its MD5 does not match the new package. Stop the stream and close TikTok LIVE Studio Lite before updating Mobile Casting."
+                    )
+                })?;
+                skip_locked_valid = true;
+            }
+        }
+
+        let mut tmp_os = dst.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        if !skip_locked_valid {
+            std::fs::write(&tmp_path, file_bytes)
+                .map_err(|e| format!("Failed writing {}: {e}", tmp_path.display()))?;
+            tmp_guard.0.push(tmp_path.clone());
+        }
+        staged.push((rel_path.as_str(), dst, tmp_path, skip_locked_valid));
+    }
+
+    // Phase 2: rename all staged `*.tmp` files into place
+    for (rel_path, dst, tmp_path, skip_locked_valid) in staged {
+        if skip_locked_valid {
+            continue;
+        }
+        // On Windows, `rename` may fail with AlreadyExists if `dst` exists; remove first or fallback
+        let rename_res = if dst.is_file() {
+            std::fs::remove_file(&dst).and_then(|()| std::fs::rename(&tmp_path, &dst))
+        } else {
+            std::fs::rename(&tmp_path, &dst)
+        };
+        if let Err(err) = rename_res {
+            if dst.is_file() {
+                let existing = std::fs::read(&dst).map_err(|e| {
+                    format!(
+                        "File '{rel_path}' became locked during update and could not be read ({e}). Stop the stream and close TikTok LIVE Studio Lite before retrying."
+                    )
+                })?;
+                md5_manifest.verify_file_bytes(rel_path, &existing).map_err(|_| {
+                    format!(
+                        "File '{rel_path}' is locked by the running bridge/stream and its MD5 does not match the new package. Stop the stream and close TikTok LIVE Studio Lite before retrying."
+                    )
+                })?;
+                let _ = std::fs::remove_file(&tmp_path);
+            } else {
+                return Err(format!(
+                    "Failed committing {} -> {}: {err}",
+                    tmp_path.display(),
+                    dst.display()
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Removes the optional Mobile Casting wired USB pack and marker from `.runtime`.
@@ -2000,5 +2093,103 @@ mod tests {
         let err = install_or_update_engine_from_cdn(Path::new("."), &rel, &cancel, |_| {})
             .expect_err("unsupported runtime version must be refused");
         assert!(err.contains("1.99.0") && err.contains("1.41.2"), "{err}");
+    }
+
+    #[test]
+    fn mobile_cast_atomic_commit_handles_locked_file_matching_and_mismatched_hash() {
+        let hex_md5 = |data: &[u8]| -> String {
+            let mut s = String::with_capacity(32);
+            for b in Md5::digest(data) {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        };
+
+        let dll_a = b"valid-acast-dll-v1412";
+        let dll_b = b"valid-castmate-dll-v1412";
+        let manifest_json = format!(
+            r#"{{
+                "criticalFiles": [],
+                "files": {{
+                    "resources\\app\\electron\\sdk\\lib\\acast.dll": "{}",
+                    "resources\\app\\electron\\sdk\\lib\\castmate.dll": "{}"
+                }}
+            }}"#,
+            hex_md5(dll_a),
+            hex_md5(dll_b)
+        );
+        let md5_manifest = Md5Manifest::parse(manifest_json.as_bytes()).unwrap();
+        let verified = vec![
+            (
+                "resources/app/electron/sdk/lib/acast.dll".to_string(),
+                dll_a.to_vec(),
+            ),
+            (
+                "resources/app/electron/sdk/lib/castmate.dll".to_string(),
+                dll_b.to_vec(),
+            ),
+        ];
+
+        let base = std::env::temp_dir().join(format!(
+            "ttl_mobile_cast_atomic_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sdk_lib = base
+            .join("resources")
+            .join("app")
+            .join("electron")
+            .join("sdk")
+            .join("lib");
+        std::fs::create_dir_all(&sdk_lib).unwrap();
+
+        let acast_path = sdk_lib.join("acast.dll");
+        let castmate_path = sdk_lib.join("castmate.dll");
+
+        // Helper: lock a file so reads still succeed (FILE_SHARE_READ) while writes/renames fail
+        #[cfg(target_os = "windows")]
+        let open_read_only_lock = |p: &Path| -> std::fs::File {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(p)
+                .expect("open with FILE_SHARE_READ lock")
+        };
+
+        // Case 1: Locked existing file with MATCHING MD5 -> succeeds and commits sibling file
+        std::fs::write(&acast_path, dll_a).unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            let _lock = open_read_only_lock(&acast_path);
+            commit_verified_mobile_cast_files(&base, &verified, &md5_manifest)
+                .expect("locked file with matching MD5 should succeed");
+            assert_eq!(std::fs::read(&castmate_path).unwrap(), dll_b);
+            assert!(!sdk_lib.join("acast.dll.tmp").exists());
+            assert!(!sdk_lib.join("castmate.dll.tmp").exists());
+        }
+
+        // Case 2: Locked existing file with MISMATCHED MD5 -> fails closed before modifying sibling
+        let old_castmate = b"old-castmate-must-stay-untouched";
+        std::fs::write(&acast_path, b"stale-corrupted-acast-dll").unwrap();
+        std::fs::write(&castmate_path, old_castmate).unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            let _lock = open_read_only_lock(&acast_path);
+            let err = commit_verified_mobile_cast_files(&base, &verified, &md5_manifest)
+                .expect_err("locked file with mismatched MD5 must fail closed");
+            assert!(
+                err.contains("Stop the stream") && err.contains("MD5"),
+                "unexpected error: {err}"
+            );
+            // Sibling file must NOT have been partially updated, and zero `.tmp` files remain
+            assert_eq!(std::fs::read(&castmate_path).unwrap(), old_castmate);
+            assert!(!sdk_lib.join("acast.dll.tmp").exists());
+            assert!(!sdk_lib.join("castmate.dll.tmp").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

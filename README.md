@@ -19,15 +19,7 @@ Lightweight Rust desktop client with an OBS layout powered by TikTok's official 
 
 ## OG vs Lite
 
-| Metric | OG `1.41.2` | Lite `v1.0.0` | Saved |
-| --- | ---: | ---: | ---: |
-| **RAM** | `1,052.1 MB` | `236.1 MB` | **`-77.6%`** (`4.5x` lighter) |
-| **Processes** | `13` (`8` Chromium + `1` GPU) | `6` (`0` Chromium UI/GPU) | **`-53.8%`** |
-| **Runtime Size** | `1,732 MB` (`5,557` files) | `591 MB` (`414` files; `6.6 MB` app) | **`-65.9%`** |
-
-![OG vs Lite Benchmark](./assets/benchmark-comparison.png)
-
-*Measured on Windows 11 (i5-13500HX, 16 GB RAM, RTX 4050), 6-sample Private Working Set average.*
+![TikTok LIVE Studio vs Studio Lite Benchmark](./assets/benchmark-comparison.png)
 
 ## Installation
 
