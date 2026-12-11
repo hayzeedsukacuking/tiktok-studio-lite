@@ -1,0 +1,19 @@
+[package]
+name = "studio-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+ingest-selector-rs = { path = "../../reference-js/rust/ingest-selector-rs" }
+bandwidth-probe-rs = { path = "../../reference-js/rust/bandwidth-probe-rs" }
+auto-adapt-rs = { path = "../../reference-js/rust/auto-adapt-rs" }
+flate2 = "1"
+getrandom = "0.2.17"
+md-5 = "0.10.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

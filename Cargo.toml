@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/studio-core",
+    "crates/studio-app",
+    "crates/studio-installer",
+]
+exclude = [
+    "reference-js/rust/ingest-selector-rs",
+    "reference-js/rust/bandwidth-probe-rs",
+    "reference-js/rust/auto-adapt-rs",
+]
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

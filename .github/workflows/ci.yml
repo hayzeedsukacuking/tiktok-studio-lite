@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows-checks:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: bridge/app/package-lock.json
+
+      - name: Install Rust toolchain components
+        shell: pwsh
+        run: |
+          rustup component add rustfmt clippy
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install bridge Node dependencies
+        working-directory: bridge/app
+        run: npm ci
+
+      - name: Rust format check
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Test excluded reference-js Rust crates
+        shell: pwsh
+        run: |
+          foreach ($crate in @("auto-adapt-rs", "bandwidth-probe-rs", "ingest-selector-rs")) {
+            Write-Host "=== Testing reference-js/rust/$crate ==="
+            Push-Location "reference-js/rust/$crate"
+            cargo test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Pop-Location
+          }
+
+      - name: Bridge Node tests
+        working-directory: bridge
+        run: node --test test/bridge_protocol.test.js
+
+      - name: Reference JS tests
+        working-directory: reference-js
+        run: node --test test/bandwidth_and_adapt.test.js test/ingest_selector.test.js

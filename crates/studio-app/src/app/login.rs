@@ -1,0 +1,353 @@
+use super::*;
+
+pub(super) fn render_qr_texture(ctx: &egui::Context, content: &str) -> Option<TextureHandle> {
+    let code = QrCode::new(content.as_bytes()).ok()?;
+    let width = code.width();
+    let quiet = 4usize;
+    let scale = 6usize;
+    let side = (width + quiet * 2) * scale;
+    let mut pixels = vec![Color32::WHITE; side * side];
+
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == qrcode::Color::Dark {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = (x + quiet) * scale + dx;
+                        let py = (y + quiet) * scale + dy;
+                        pixels[py * side + px] = Color32::from_rgb(12, 14, 18);
+                    }
+                }
+            }
+        }
+    }
+
+    let img = ColorImage {
+        size: [side, side],
+        pixels,
+    };
+    Some(ctx.load_texture("tiktok_login_qr", img, TextureOptions::NEAREST))
+}
+
+impl StudioLiteApp {
+    pub(super) fn import_original_session(&mut self) {
+        let own_pid = self.bridge.as_ref().map_or(0, |b| b.child_pid());
+        let allowed = if own_pid > 0 { vec![own_pid] } else { vec![] };
+        if let Err(e) = check_no_conflicting_tiktok_studio(&allowed) {
+            self.error_banner = Some(e);
+            return;
+        }
+        let Some(orig_dir) = default_original_tiktok_appdata() else {
+            self.error_banner = Some("AppData folder not found.".into());
+            return;
+        };
+        if let Some(old) = self.bridge.take() {
+            old.shutdown();
+        }
+        let dst = self.project_root.join(".userdata");
+        match copy_original_session_storage(&orig_dir, &dst) {
+            Ok(_) => {
+                self.error_banner = None;
+                self.busy_label = Some("Importing session...".into());
+                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+            }
+            Err(e) => {
+                self.error_banner = Some(e);
+                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+            }
+        }
+    }
+
+    pub(super) fn start_browser_login(&mut self) {
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        self.busy_label = Some("Signing in...".into());
+        self.error_banner = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            match client.call("auth.openBrowserLogin", json!({}), Duration::from_secs(300)) {
+                Ok(_) => {
+                    let auth = client
+                        .call("auth.getStatus", json!({}), Duration::from_secs(14))
+                        .unwrap_or_else(|_| json!({"loggedIn": false}));
+                    let _ = tx.send(WorkerMsg::AuthUpdated(auth));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(format!("Sign-in failed: {e}")));
+                }
+            }
+        });
+    }
+
+    pub(super) fn request_qr_login(&mut self) {
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        self.busy_label = Some("Loading QR...".into());
+        self.error_banner = None;
+        self.qr_scan_status = "loading".into();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            match client.call("auth.getQrCode", json!({}), Duration::from_secs(18)) {
+                Ok(res) => {
+                    let data = &res["data"];
+                    let token = data["token"].as_str().unwrap_or("").to_string();
+                    let client_secret = data["clientSecret"].as_str().unwrap_or("").to_string();
+                    let qr_url = data["qrcode_index_url"].as_str().unwrap_or("").to_string();
+                    let qr_png_base64 = data["qrPngBase64"]
+                        .as_str()
+                        .or_else(|| data["qrcode"].as_str().filter(|s| !s.starts_with("http")))
+                        .unwrap_or("")
+                        .to_string();
+
+                    if token.is_empty() || (qr_url.is_empty() && qr_png_base64.is_empty()) {
+                        let _ = tx.send(WorkerMsg::Error(
+                            "QR code unavailable. Try Browser Login or Import Session.".into(),
+                        ));
+                    } else {
+                        let _ = tx.send(WorkerMsg::QrReady {
+                            qr_url,
+                            qr_png_base64,
+                            token,
+                            client_secret,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(format!("QR request failed: {e}")));
+                }
+            }
+        });
+    }
+
+    pub(super) fn poll_qr_if_needed(&mut self) {
+        let Some(token) = self.qr_token.clone() else {
+            return;
+        };
+        if self.last_qr_poll.elapsed() < Duration::from_millis(1600) {
+            return;
+        }
+        if self.qr_poll_inflight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.last_qr_poll = Instant::now();
+        let Some(client) = self.bridge.clone() else {
+            self.qr_poll_inflight.store(false, Ordering::SeqCst);
+            return;
+        };
+        let secret = self.qr_client_secret.clone();
+        let inflight = Arc::clone(&self.qr_poll_inflight);
+        let tx = self.tx.clone();
+
+        thread::spawn(move || {
+            if let Ok(res) = client.call(
+                "auth.checkQrConnect",
+                json!({ "token": token, "clientSecret": secret }),
+                Duration::from_secs(12),
+            ) {
+                let status = res["data"]["status"].as_str().unwrap_or("new").to_string();
+                let auth = if status == "confirmed" {
+                    if res["auth"].is_object() {
+                        Some(res["auth"].clone())
+                    } else {
+                        client
+                            .call("auth.getStatus", json!({}), Duration::from_secs(12))
+                            .ok()
+                    }
+                } else {
+                    None
+                };
+                let _ = tx.send(WorkerMsg::QrPollState { status, auth });
+            }
+            inflight.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub(super) fn logout_account(&mut self) {
+        self.logged_in = false;
+        self.uid.clear();
+        self.nickname.clear();
+        self.profile.last_nickname.clear();
+        self.profile.last_uid.clear();
+        self.boost_cards.clear();
+        self.boost_cards_fetched_session = false;
+        self.clear_active_boost();
+        self.save_profile();
+
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        self.busy_label = Some("Signing out...".into());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = client.call("auth.logout", json!({}), Duration::from_secs(10));
+            let _ = tx.send(WorkerMsg::AuthUpdated(json!({
+                "loggedIn": false,
+                "uid": "",
+                "nickname": ""
+            })));
+        });
+    }
+
+    pub(super) fn apply_auth_json(&mut self, auth: &Value) {
+        let is_logged = auth["loggedIn"].as_bool().unwrap_or(false);
+        self.logged_in = is_logged;
+        if is_logged {
+            let new_uid = auth["uid"].as_str().unwrap_or("").trim().to_string();
+            let new_nick = auth["nickname"].as_str().unwrap_or("").trim().to_string();
+            let new_avatar = auth["avatarUrl"].as_str().unwrap_or("").trim().to_string();
+            if !new_uid.is_empty() {
+                self.uid = new_uid;
+            }
+            if !new_nick.is_empty() {
+                self.nickname = new_nick;
+            }
+            if !new_avatar.is_empty() {
+                self.host_avatar_url = new_avatar.clone();
+                for item in &mut self.live_feed.items {
+                    if item.kind == LiveFeedKind::HostChat && item.avatar_url.is_empty() {
+                        item.avatar_url = new_avatar.clone();
+                    }
+                }
+            }
+            if self.profile.last_nickname != self.nickname || self.profile.last_uid != self.uid {
+                self.profile.last_nickname = self.nickname.clone();
+                self.profile.last_uid = self.uid.clone();
+                self.save_profile();
+            }
+        } else {
+            self.uid.clear();
+            self.nickname.clear();
+            self.host_avatar_url.clear();
+            self.boost_cards.clear();
+            self.boost_cards_fetched_session = false;
+            self.clear_active_boost();
+            if !self.profile.last_nickname.is_empty() || !self.profile.last_uid.is_empty() {
+                self.profile.last_nickname.clear();
+                self.profile.last_uid.clear();
+                self.save_profile();
+            }
+        }
+    }
+    pub(super) fn ui_modal_account_and_qr(&mut self, ctx: &egui::Context) {
+        if !self.show_account_modal {
+            return;
+        }
+        let mut open = self.show_account_modal;
+        show_studio_modal(
+            ctx,
+            "obs_account_modal",
+            "Account",
+            None,
+            390.0,
+            &mut open,
+            |ui, _inner_w| {
+                if self.logged_in {
+                    egui::Frame::new()
+                        .fill(BG_STAGE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DOCK))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                paint_status_pill(
+                                    ui,
+                                    STATE_EMERALD,
+                                    Color32::from_rgb(17, 34, 28),
+                                    Color32::from_rgb(26, 58, 46),
+                                    STATE_EMERALD,
+                                    "Connected",
+                                );
+                                ui.label(
+                                    RichText::new(format_account_handle(&self.nickname, &self.uid))
+                                        .color(TEXT_PRIMARY)
+                                        .strong()
+                                        .size(13.5),
+                                );
+                            });
+                            if !self.uid.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("ID {}", self.uid))
+                                        .color(TEXT_MUTED)
+                                        .size(11.5),
+                                );
+                            }
+                        });
+                    ui.add_space(8.0);
+                    if ui
+                        .add_enabled(!self.is_live, egui::Button::new("Sign Out"))
+                        .clicked()
+                    {
+                        self.logout_account();
+                    }
+                } else {
+                    let can_act = self.busy_label.is_none() && !self.is_live;
+
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(can_act, egui::Button::new("Import Session"))
+                            .clicked()
+                        {
+                            self.import_original_session();
+                        }
+                        if ui
+                            .add_enabled(
+                                can_act && self.bridge.is_some(),
+                                egui::Button::new("Browser Login"),
+                            )
+                            .clicked()
+                        {
+                            self.start_browser_login();
+                        }
+                        let qr_btn_lbl = if self.qr_texture.is_some() {
+                            "Reload QR"
+                        } else {
+                            "QR Code"
+                        };
+                        if ui
+                            .add_enabled(
+                                can_act && self.bridge.is_some(),
+                                egui::Button::new(qr_btn_lbl),
+                            )
+                            .clicked()
+                        {
+                            self.request_qr_login();
+                        }
+                    });
+
+                    if let Some(tex_id) = self.qr_texture.as_ref().map(TextureHandle::id) {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            ui.image((tex_id, Vec2::new(200.0, 200.0)));
+                            ui.add_space(6.0);
+                            match self.qr_scan_status.as_str() {
+                                "scanned" => {
+                                    ui.label(
+                                        RichText::new("Confirm on your phone")
+                                            .color(STATE_EMERALD)
+                                            .strong(),
+                                    );
+                                }
+                                "expired" | "refuse" => {
+                                    ui.label(
+                                        RichText::new("Code expired").color(STATE_RED).strong(),
+                                    );
+                                }
+                                _ => {
+                                    ui.label(
+                                        RichText::new("Scan with TikTok app").color(TEXT_SECONDARY),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            },
+        );
+        self.show_account_modal = open;
+    }
+}
