@@ -317,6 +317,28 @@ impl OwnedWin32WindowIcons {
     }
 }
 
+/// Unique dark obsidian RGB key color used when Pop-Out Live Feed "Clear BG" is enabled.
+pub const POPOUT_COLORKEY_RGB: [u8; 3] = [8, 9, 12];
+
+/// Applies or clears Win32 DWM layered window transparency (`WS_EX_LAYERED` + `LWA_ALPHA` /
+/// `LWA_COLORKEY`) on a window of the current process matching `title`.
+pub fn apply_window_transparency_titled(
+    title: &str,
+    enabled: bool,
+    opacity_pct: u8,
+    clear_bg: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::apply_window_transparency_titled(title, enabled, opacity_pct, clear_bg)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, enabled, opacity_pct, clear_bg);
+        false
+    }
+}
+
 pub fn decode_image_bytes_to_color_image(bytes: &[u8]) -> Option<ColorImage> {
     let dyn_img = image::load_from_memory(bytes).ok()?;
     let rgba = dyn_img.to_rgba8();
@@ -754,6 +776,8 @@ mod win32_gdi {
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowLongW(hwnd: Hwnd, n_index: i32) -> i32;
+        fn SetWindowLongW(hwnd: Hwnd, n_index: i32, dw_new_long: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> Bool;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut WinRect) -> Bool;
     }
 
@@ -889,6 +913,74 @@ mod win32_gdi {
                 EnumWindows(enum_proc, (&mut ctx as *mut ApplyCtx) as isize);
                 ctx.applied > 0
             }
+        }
+    }
+
+    pub fn apply_window_transparency_titled(
+        title: &str,
+        enabled: bool,
+        opacity_pct: u8,
+        clear_bg: bool,
+    ) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        const GWL_EXSTYLE_IDX: i32 = -20;
+        const WS_EX_LAYERED_BIT: i32 = 0x0008_0000;
+        const LWA_COLORKEY: u32 = 0x0000_0001;
+        const LWA_ALPHA: u32 = 0x0000_0002;
+
+        struct LayerCtx {
+            pid: u32,
+            expected_title: Vec<u16>,
+            active: bool,
+            alpha: u8,
+            clear_bg: bool,
+            applied: usize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+            unsafe {
+                let ctx = &mut *(lparam as *mut LayerCtx);
+                let mut win_pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut win_pid);
+                if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
+                        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE_IDX);
+                        if ctx.active {
+                            if (ex & WS_EX_LAYERED_BIT) == 0 {
+                                SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, ex | WS_EX_LAYERED_BIT);
+                            }
+                            let [r, g, b] = super::POPOUT_COLORKEY_RGB;
+                            let cr_key = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+                            let flags = LWA_ALPHA | if ctx.clear_bg { LWA_COLORKEY } else { 0 };
+                            SetLayeredWindowAttributes(hwnd, cr_key, ctx.alpha, flags);
+                        } else if (ex & WS_EX_LAYERED_BIT) != 0 {
+                            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                            SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, ex & !WS_EX_LAYERED_BIT);
+                        }
+                        ctx.applied += 1;
+                    }
+                }
+                1
+            }
+        }
+
+        let clamped_pct = opacity_pct.clamp(25, 100);
+        let active = enabled && (clamped_pct < 100 || clear_bg);
+        let alpha = ((clamped_pct as u32 * 255 + 50) / 100).clamp(64, 255) as u8;
+        let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        unsafe {
+            let mut ctx = LayerCtx {
+                pid: GetCurrentProcessId(),
+                expected_title,
+                active,
+                alpha,
+                clear_bg: enabled && clear_bg,
+                applied: 0,
+            };
+            EnumWindows(enum_proc, (&mut ctx as *mut LayerCtx) as isize);
+            ctx.applied > 0
         }
     }
 

@@ -3131,8 +3131,9 @@ impl StudioLiteApp {
         }
 
         if self.live_feed_popped_out {
+            const POPOUT_TITLE: &str = "Live Feed - TikTok LIVE Studio Lite";
             let mut builder = egui::ViewportBuilder::default()
-                .with_title("Live Feed - TikTok LIVE Studio Lite")
+                .with_title(POPOUT_TITLE)
                 .with_inner_size([360.0, 620.0])
                 .with_min_inner_size([280.0, 320.0]);
             if self.live_feed_always_on_top {
@@ -3144,12 +3145,46 @@ impl StudioLiteApp {
                     // Closing the detached window cleanly re-docks Live Feed into the main window
                     self.live_feed_popped_out = false;
                     self.live_feed_settings_open = false;
+                    self.live_feed_applied_transparency = None;
+                    self.live_feed_popout_icon_applied = false;
                     return;
                 }
+                if !self.live_feed_popout_icon_applied
+                    && let Some(icons) = &self.win32_window_icons
+                {
+                    self.live_feed_popout_icon_applied = icons.apply_to_window_titled(POPOUT_TITLE);
+                }
+                let desired_trans = (
+                    self.profile.live_feed_settings.popout_transparent,
+                    self.profile
+                        .live_feed_settings
+                        .popout_opacity_pct
+                        .clamp(25, 100),
+                    self.profile.live_feed_settings.popout_clear_bg,
+                );
+                if self.live_feed_applied_transparency != Some(desired_trans)
+                    && apply_window_transparency_titled(
+                        POPOUT_TITLE,
+                        desired_trans.0,
+                        desired_trans.1,
+                        desired_trans.2,
+                    )
+                {
+                    self.live_feed_applied_transparency = Some(desired_trans);
+                }
+                let panel_bg = if desired_trans.0 && desired_trans.2 {
+                    Color32::from_rgb(
+                        POPOUT_COLORKEY_RGB[0],
+                        POPOUT_COLORKEY_RGB[1],
+                        POPOUT_COLORKEY_RGB[2],
+                    )
+                } else {
+                    BG_DOCK
+                };
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
-                            .fill(BG_DOCK)
+                            .fill(panel_bg)
                             .inner_margin(Margin::symmetric(10, 8)),
                     )
                     .show(vp_ctx, |ui| {
@@ -3320,6 +3355,44 @@ impl StudioLiteApp {
                         {
                             toggle_pin = true;
                         }
+                        let glass_on = self.profile.live_feed_settings.popout_transparent;
+                        let glass_btn = egui::Button::new(
+                            RichText::new("Glass")
+                                .color(if glass_on {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_SECONDARY
+                                })
+                                .size(10.5),
+                        )
+                        .fill(if glass_on {
+                            OBS_BLUE_SELECTED
+                        } else {
+                            BG_SURFACE
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if glass_on {
+                                OBS_BLUE_ACCENT
+                            } else {
+                                BORDER_CONTROL
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(4));
+                        if ui
+                            .add(glass_btn)
+                            .on_hover_text("Make pop-out Live Feed window transparent")
+                            .clicked()
+                        {
+                            self.profile.live_feed_settings.popout_transparent = !glass_on;
+                            if self.profile.live_feed_settings.popout_transparent
+                                && self.profile.live_feed_settings.popout_opacity_pct >= 100
+                                && !self.profile.live_feed_settings.popout_clear_bg
+                            {
+                                self.profile.live_feed_settings.popout_opacity_pct = 75;
+                            }
+                            settings_changed = true;
+                        }
                     } else if icon_button(
                         ui,
                         ObsIcon::Window,
@@ -3376,14 +3449,73 @@ impl StudioLiteApp {
                 });
             });
 
+            if is_popout && self.profile.live_feed_settings.popout_transparent {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Opacity").color(TEXT_SECONDARY).size(10.5));
+                            let mut pct = self
+                                .profile
+                                .live_feed_settings
+                                .popout_opacity_pct
+                                .clamp(25, 100);
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut pct, 25..=100)
+                                        .suffix("%")
+                                        .show_value(true),
+                                )
+                                .changed()
+                            {
+                                self.profile.live_feed_settings.popout_opacity_pct = pct;
+                                settings_changed = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.profile.live_feed_settings.popout_clear_bg,
+                                    RichText::new("Clear BG").size(10.5),
+                                )
+                                .on_hover_text(
+                                    "Hide empty background so only Live Feed cards float over windows",
+                                )
+                                .changed()
+                            {
+                                settings_changed = true;
+                            }
+                        });
+                    });
+            }
+
             ui.add_space(6.0);
 
             // Scrollable live feed body (reserves bottom 40px for Host chat input bar)
             let feed_h = (ui.available_height() - 40.0).max(90.0);
             let feed_settings = self.profile.live_feed_settings.clone();
+            let clear_feed_bg =
+                is_popout && feed_settings.popout_transparent && feed_settings.popout_clear_bg;
+            let feed_fill = if clear_feed_bg {
+                Color32::from_rgb(
+                    POPOUT_COLORKEY_RGB[0],
+                    POPOUT_COLORKEY_RGB[1],
+                    POPOUT_COLORKEY_RGB[2],
+                )
+            } else {
+                BG_STAGE
+            };
+            let feed_stroke = if clear_feed_bg {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0_f32, BORDER_SUBTLE)
+            };
             egui::Frame::new()
-                .fill(BG_STAGE)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .fill(feed_fill)
+                .stroke(feed_stroke)
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(8, 8))
                 .show(ui, |ui| {
@@ -3836,6 +3968,8 @@ impl StudioLiteApp {
         if toggle_popout {
             self.live_feed_popped_out = !self.live_feed_popped_out;
             self.live_feed_settings_open = false;
+            self.live_feed_applied_transparency = None;
+            self.live_feed_popout_icon_applied = false;
         }
     }
 }

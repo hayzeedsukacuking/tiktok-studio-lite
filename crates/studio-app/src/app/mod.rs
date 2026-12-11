@@ -32,12 +32,13 @@ use crate::source_render::{
     render_transparent_alert_png,
 };
 use crate::win_preview::{
-    OfficialBrandIcon, OwnedWin32WindowIcons, PreviewImageCache, WinMultimediaTimerGuard,
-    augment_catalog_with_win32_windows, compose_local_obs_preview,
-    decode_avatar_bytes_to_color_image, decode_image_bytes_to_color_image,
-    disable_current_process_eco_qos, load_image_file_to_color_image, load_official_tiktok_icon,
-    optimize_media_child_processes, play_live_alert_sound, preview_frame_fingerprint,
-    set_current_thread_below_normal, trim_process_working_set,
+    OfficialBrandIcon, OwnedWin32WindowIcons, POPOUT_COLORKEY_RGB, PreviewImageCache,
+    WinMultimediaTimerGuard, apply_window_transparency_titled, augment_catalog_with_win32_windows,
+    compose_local_obs_preview, decode_avatar_bytes_to_color_image,
+    decode_image_bytes_to_color_image, disable_current_process_eco_qos,
+    load_image_file_to_color_image, load_official_tiktok_icon, optimize_media_child_processes,
+    play_live_alert_sound, preview_frame_fingerprint, set_current_thread_below_normal,
+    trim_process_working_set,
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Margin, Pos2, Rect,

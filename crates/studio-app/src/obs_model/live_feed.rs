@@ -90,6 +90,16 @@ pub struct LiveFeedSettings {
     pub custom_sound_gift: String,
     #[serde(default)]
     pub custom_sound_share: String,
+    #[serde(default)]
+    pub popout_transparent: bool,
+    #[serde(default = "default_popout_opacity_pct")]
+    pub popout_opacity_pct: u8,
+    #[serde(default)]
+    pub popout_clear_bg: bool,
+}
+
+fn default_popout_opacity_pct() -> u8 {
+    75
 }
 
 impl Default for LiveFeedSettings {
@@ -110,6 +120,9 @@ impl Default for LiveFeedSettings {
             custom_sound_follow: String::new(),
             custom_sound_gift: String::new(),
             custom_sound_share: String::new(),
+            popout_transparent: false,
+            popout_opacity_pct: default_popout_opacity_pct(),
+            popout_clear_bg: false,
         }
     }
 }
