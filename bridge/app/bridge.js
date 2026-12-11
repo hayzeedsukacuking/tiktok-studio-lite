@@ -78,6 +78,7 @@ const {
 } = require('./protocol_core.js');
 
 const GAME_HOOK_FALLBACK_TIMEOUT_MS = 3000;
+const BROWSER_SOURCE_PARTITION = 'persist:browser-sources';
 
 const TIKTOK_STUDIO_AID = 8311;
 const MSSDK_DISPATCH_URL = 'https://mssdk-sg.tiktokv.com/';
@@ -2920,7 +2921,10 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         } catch {}
       };
       try {
-        fs.writeFileSync(debugLogPath, `[${new Date().toISOString()}] init url=${validUrl} size=${bw}x${bh}@${bfps}\n`);
+        fs.writeFileSync(
+          debugLogPath,
+          `[${new Date().toISOString()}] init url=${validUrl} size=${bw}x${bh}@${bfps} partition=${BROWSER_SOURCE_PARTITION}\n`
+        );
       } catch {}
 
       const win = new BrowserWindow({
@@ -2931,6 +2935,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         transparent: true,
         backgroundColor: '#00000000',
         webPreferences: {
+          partition: BROWSER_SOURCE_PARTITION,
           offscreen: true,
           contextIsolation: true,
           nodeIntegration: false,
@@ -4290,6 +4295,8 @@ initTtnetBeforeReady();
 
 app.whenReady().then(async () => {
   session.defaultSession.clearCache().catch(() => {});
+  // Clear HTTP cache only for the isolated browser-source partition; keep overlay cookies intact.
+  session.fromPartition(BROWSER_SOURCE_PARTITION).clearCache().catch(() => {});
   await initTtnetAndMetaSec();
 
   // One-shot read-only Webcast precheck diagnostic mode (verifies 1.41.2 version_code/sdk headers without going live)
