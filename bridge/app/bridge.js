@@ -4075,7 +4075,6 @@ const rpcCtx = {
   sendEvent,
   session,
   shouldUseMediaSdkSceneTransition,
-  shuttingDown,
   state,
   streamEventListeners,
   syncSessionCookiesAcrossDomains,

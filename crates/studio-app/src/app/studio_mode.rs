@@ -1,5 +1,33 @@
 use super::*;
 
+/// Converts raw internal/OS/IPC error messages into clean user-facing text without exposing
+/// internal pipe paths, OS error codes, or raw exit codes in the UI banner.
+fn friendly_user_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("named pipe")
+        || lower.contains("\\\\.\\pipe\\")
+        || lower.contains("bridge process disconnected")
+        || lower.contains("bridge exited")
+        || lower.contains("bridge is not connected")
+    {
+        return "Streaming engine failed to connect. Please restart the app.".into();
+    }
+    if lower.contains("timed out") {
+        return "Request timed out. Please try again.".into();
+    }
+    let cleaned = if let Some(idx) = trimmed.find(" (os error ") {
+        trimmed[..idx].trim_end()
+    } else {
+        trimmed
+    };
+    if cleaned.is_empty() {
+        "Something went wrong. Please try again.".into()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 pub(super) fn paint_stage_with_transition(
     painter: &egui::Painter,
     stage_rect: Rect,
@@ -1191,7 +1219,7 @@ impl StudioLiteApp {
                 }
                 WorkerMsg::Error(err) => {
                     self.busy_label = None;
-                    self.error_banner = Some(err);
+                    self.error_banner = Some(friendly_user_error(&err));
                 }
             }
         }

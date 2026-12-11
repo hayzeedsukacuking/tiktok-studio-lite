@@ -25,7 +25,6 @@ module.exports = function createStreamRpcHandlers(ctx) {
     pushLiveStudioSei,
     resolveAudioEncoder,
     resolveVideoEncoder,
-    shuttingDown,
     state,
     streamEventListeners,
     syncSessionCookiesAcrossDomains,
