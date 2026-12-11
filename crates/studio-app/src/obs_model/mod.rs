@@ -1285,4 +1285,95 @@ mod tests {
         assert_eq!(default_browser_source_dimensions(1920, 1080), (800, 600));
         assert_eq!(default_browser_source_dimensions(1080, 1080), (800, 600));
     }
+
+    #[test]
+    fn browser_auto_fit_trims_transparent_margins_and_expands_monotonically() {
+        let mut layer = ObsLayer {
+            id: "browser_1".into(),
+            kind: LayerKind::Browser,
+            x: 100.0,
+            y: 50.0,
+            width: 800.0,
+            height: 600.0,
+            source_width: 800.0,
+            source_height: 600.0,
+            payload: json!({ "url": "https://sociabuzz.com/test" }),
+            ..ObsLayer::default()
+        };
+
+        // Thin loading bar (<24px tall) must not prematurely shrink the box
+        let bar = BrowserContentBounds {
+            layer_id: "browser_1".into(),
+            img_w: 800,
+            img_h: 600,
+            min_x: 120,
+            min_y: 315,
+            max_x: 680,
+            max_y: 320,
+        };
+        assert!(!apply_browser_auto_fit_bounds(&mut layer, &bar));
+        assert_eq!(layer.crop_left, 0.0);
+
+        // First real Mediashare frame [120..680, 0..410] trims margins with 8px padding
+        // while keeping visible content pixel-locked at canvas x=220..780, y=50..460
+        let media = BrowserContentBounds {
+            layer_id: "browser_1".into(),
+            img_w: 800,
+            img_h: 600,
+            min_x: 120,
+            min_y: 0,
+            max_x: 680,
+            max_y: 410,
+        };
+        assert!(apply_browser_auto_fit_bounds(&mut layer, &media));
+        assert_eq!(layer.crop_left, 112.0);
+        assert_eq!(layer.crop_top, 0.0);
+        assert_eq!(layer.crop_right, 112.0);
+        assert_eq!(layer.crop_bottom, 182.0);
+        assert_eq!(layer.x, 212.0);
+        assert_eq!(layer.y, 50.0);
+        assert_eq!(layer.width, 576.0);
+        assert_eq!(layer.height, 418.0);
+
+        // Smaller subsequent frame must NOT shrink or jitter
+        let smaller = BrowserContentBounds {
+            layer_id: "browser_1".into(),
+            img_w: 800,
+            img_h: 600,
+            min_x: 200,
+            min_y: 40,
+            max_x: 600,
+            max_y: 300,
+        };
+        assert!(!apply_browser_auto_fit_bounds(&mut layer, &smaller));
+
+        // User resizes layer to 50% scale; a taller message arriving later must expand
+        // crop_bottom while keeping top anchor and 0.5x pixel scale intact
+        layer.width = 288.0;
+        layer.height = 209.0;
+        let taller = BrowserContentBounds {
+            layer_id: "browser_1".into(),
+            img_w: 800,
+            img_h: 600,
+            min_x: 120,
+            min_y: 0,
+            max_x: 680,
+            max_y: 470,
+        };
+        assert!(apply_browser_auto_fit_bounds(&mut layer, &taller));
+        assert_eq!(layer.crop_bottom, 122.0);
+        assert_eq!(layer.y, 50.0);
+        assert_eq!(layer.height, 239.0);
+
+        // Reset restores uncropped dimensions at the same 0.5x scale
+        assert!(reset_layer_crop_preserving_visual_position(&mut layer));
+        assert_eq!(layer.crop_left, 0.0);
+        assert_eq!(layer.crop_bottom, 0.0);
+        assert_eq!(layer.width, 400.0);
+        assert_eq!(layer.height, 300.0);
+
+        // Disabled autoFitBounds skips adjustments
+        layer.payload["autoFitBounds"] = json!(false);
+        assert!(!apply_browser_auto_fit_bounds(&mut layer, &media));
+    }
 }

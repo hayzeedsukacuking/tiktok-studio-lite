@@ -579,6 +579,7 @@ impl StudioLiteApp {
                                 "url": url,
                                 "muted": self.add_source_browser_muted,
                                 "customCss": self.add_source_browser_css.trim(),
+                                "autoFitBounds": true,
                             }),
                             width: fit_w,
                             height: fit_h,
@@ -1112,6 +1113,7 @@ impl StudioLiteApp {
                             .get("muted")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        let mut cur_auto_fit = browser_auto_fit_enabled(layer);
                         let mut cur_css = layer
                             .payload
                             .get("customCss")
@@ -1120,7 +1122,11 @@ impl StudioLiteApp {
                             .to_string();
                         let mut cur_w = (layer.source_width.round() as u32).clamp(160, 1920);
                         let mut cur_h = (layer.source_height.round() as u32).clamp(90, 1920);
+                        let prev_w = cur_w;
+                        let prev_h = cur_h;
                         let mut other_changed = false;
+                        let mut auto_fit_toggled = false;
+                        let mut reset_border_clicked = false;
 
                         ui.label(RichText::new("URL").color(TEXT_SECONDARY).size(12.0));
                         let url_resp = ui.add(
@@ -1163,9 +1169,17 @@ impl StudioLiteApp {
                                 other_changed = true;
                             }
                         });
-                        if ui.checkbox(&mut cur_muted, "Mute browser audio").changed() {
-                            other_changed = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut cur_muted, "Mute browser audio").changed() {
+                                other_changed = true;
+                            }
+                            if ui
+                                .checkbox(&mut cur_auto_fit, "Auto-fit border to content")
+                                .changed()
+                            {
+                                auto_fit_toggled = true;
+                            }
+                        });
                         ui.label(
                             RichText::new("Custom CSS (optional)")
                                 .color(TEXT_SECONDARY)
@@ -1182,17 +1196,42 @@ impl StudioLiteApp {
                             other_changed = true;
                         }
                         ui.add_space(4.0);
-                        if ui.button("Refresh Cache").clicked() {
-                            refresh_browser_for_layer = Some(layer.id.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Refresh Cache").clicked() {
+                                refresh_browser_for_layer = Some(layer.id.clone());
+                            }
+                            if ui.button("Reset Border").clicked() {
+                                reset_border_clicked = true;
+                            }
+                        });
                         let trimmed_draft = draft_url.trim().to_string();
                         let url_changed = url_commit_requested && trimmed_draft != committed_url;
+                        let dims_changed = cur_w != prev_w || cur_h != prev_h;
+                        if reset_border_clicked {
+                            cur_auto_fit = true;
+                            reset_layer_crop_preserving_visual_position(layer);
+                            if let Some(obj) = layer.payload.as_object_mut() {
+                                obj.insert("autoFitBounds".into(), json!(true));
+                            }
+                            trigger_transform_only = Some(layer.clone());
+                        } else if auto_fit_toggled && !url_changed && !other_changed {
+                            if let Some(obj) = layer.payload.as_object_mut() {
+                                obj.insert("autoFitBounds".into(), json!(cur_auto_fit));
+                            }
+                            if cur_auto_fit {
+                                reset_layer_crop_preserving_visual_position(layer);
+                            }
+                            trigger_transform_only = Some(layer.clone());
+                        }
                         if url_changed || other_changed {
                             let effective_url = if url_changed {
                                 trimmed_draft
                             } else {
                                 committed_url
                             };
+                            if (url_changed || dims_changed) && cur_auto_fit {
+                                reset_layer_crop_preserving_visual_position(layer);
+                            }
                             layer.source_key = effective_url.clone();
                             layer.source_width = cur_w as f32;
                             layer.source_height = cur_h as f32;
@@ -1200,6 +1239,7 @@ impl StudioLiteApp {
                                 "url": effective_url,
                                 "muted": cur_muted,
                                 "customCss": cur_css,
+                                "autoFitBounds": cur_auto_fit,
                             });
                             trigger_full_sync = true;
                         }
@@ -1812,6 +1852,7 @@ impl StudioLiteApp {
                 ui.separator();
                 ui.label(RichText::new("Transform & Crop").strong().size(12.5));
                 let mut t_mod = false;
+                let mut crop_mod = false;
                 egui::Grid::new("crop_transform_grid")
                     .num_columns(4)
                     .spacing([10.0, 6.0])
@@ -1845,7 +1886,7 @@ impl StudioLiteApp {
                         ui.end_row();
 
                         ui.label("Crop Left");
-                        t_mod |= ui
+                        crop_mod |= ui
                             .add(
                                 egui::DragValue::new(&mut layer.crop_left)
                                     .range(0.0..=3000.0)
@@ -1853,7 +1894,7 @@ impl StudioLiteApp {
                             )
                             .changed();
                         ui.label("Crop Right");
-                        t_mod |= ui
+                        crop_mod |= ui
                             .add(
                                 egui::DragValue::new(&mut layer.crop_right)
                                     .range(0.0..=3000.0)
@@ -1863,7 +1904,7 @@ impl StudioLiteApp {
                         ui.end_row();
 
                         ui.label("Crop Top");
-                        t_mod |= ui
+                        crop_mod |= ui
                             .add(
                                 egui::DragValue::new(&mut layer.crop_top)
                                     .range(0.0..=3000.0)
@@ -1871,7 +1912,7 @@ impl StudioLiteApp {
                             )
                             .changed();
                         ui.label("Crop Bottom");
-                        t_mod |= ui
+                        crop_mod |= ui
                             .add(
                                 egui::DragValue::new(&mut layer.crop_bottom)
                                     .range(0.0..=3000.0)
@@ -1880,6 +1921,15 @@ impl StudioLiteApp {
                             .changed();
                         ui.end_row();
                     });
+
+                if crop_mod && layer.kind == LayerKind::Browser {
+                    if let Some(obj) = layer.payload.as_object_mut() {
+                        obj.insert("autoFitBounds".into(), json!(false));
+                    }
+                    t_mod = true;
+                } else if crop_mod {
+                    t_mod = true;
+                }
 
                 if t_mod {
                     trigger_transform_only = Some(layer.clone());

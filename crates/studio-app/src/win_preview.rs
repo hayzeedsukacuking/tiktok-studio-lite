@@ -494,11 +494,13 @@ pub struct LocalPreviewResult {
 }
 
 type ResizedImageKey = (String, u32, u32, (i32, i32, i32, i32));
+pub type CachedAlphaBounds = (u32, u32, u32, u32, u32, u32);
 
 #[derive(Default)]
 pub struct PreviewImageCache {
     originals: HashMap<String, RgbaImage>,
     file_meta: HashMap<String, (Option<std::time::SystemTime>, u64)>,
+    content_bounds: HashMap<String, Option<CachedAlphaBounds>>,
     resized: HashMap<ResizedImageKey, RgbaImage>,
     #[cfg(target_os = "windows")]
     gdi_primary: win32_gdi::GdiScratchDib,
@@ -506,17 +508,68 @@ pub struct PreviewImageCache {
     gdi_window_full: win32_gdi::GdiScratchDib,
 }
 
+/// Computes the tight non-transparent bounding box `(min_x, min_y, max_x_excl, max_y_excl)` of an
+/// RGBA image, ignoring pixels whose alpha is below `min_alpha`.
+pub fn compute_image_alpha_bounds(img: &RgbaImage, min_alpha: u8) -> Option<(u32, u32, u32, u32)> {
+    let w = img.width();
+    let h = img.height();
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let raw = img.as_raw();
+    let stride = (w as usize) * 4;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for (y, row) in raw.chunks_exact(stride).enumerate() {
+        let mut row_min_x = w;
+        let mut row_max_x = 0u32;
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            if px[3] >= min_alpha {
+                let xu = x as u32;
+                if xu < row_min_x {
+                    row_min_x = xu;
+                }
+                row_max_x = xu + 1;
+            }
+        }
+        if row_max_x > row_min_x {
+            let yu = y as u32;
+            if yu < min_y {
+                min_y = yu;
+            }
+            max_y = yu + 1;
+            if row_min_x < min_x {
+                min_x = row_min_x;
+            }
+            if row_max_x > max_x {
+                max_x = row_max_x;
+            }
+        }
+    }
+
+    if max_x > min_x && max_y > min_y {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
+}
+
 impl PreviewImageCache {
     #[cfg(test)]
     pub fn put_original(&mut self, key: String, image: RgbaImage) {
         self.resized.retain(|(k, _, _, _), _| k != &key);
         self.file_meta.remove(&key);
+        self.content_bounds.remove(&key);
         self.originals.insert(key, image);
     }
 
     pub fn invalidate_path(&mut self, path: &str) {
         self.originals.remove(path);
         self.file_meta.remove(path);
+        self.content_bounds.remove(path);
         self.resized.retain(|(k, _, _, _), _| k != path);
     }
 
@@ -525,6 +578,8 @@ impl PreviewImageCache {
         self.originals.clear();
         self.originals.shrink_to_fit();
         self.file_meta.clear();
+        self.content_bounds.clear();
+        self.content_bounds.shrink_to_fit();
         self.resized.clear();
         self.resized.shrink_to_fit();
         #[cfg(target_os = "windows")]
@@ -532,6 +587,52 @@ impl PreviewImageCache {
             self.gdi_primary.release();
             self.gdi_window_full.release();
         }
+    }
+
+    fn ensure_original_loaded(&mut self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        // Reload automatically when dynamic frame files (e.g. Browser Source latest PNG) change on disk.
+        if let Ok(meta) = std::fs::metadata(path) {
+            let sig = (meta.modified().ok(), meta.len());
+            if self.file_meta.get(path) != Some(&sig) {
+                self.originals.remove(path);
+                self.content_bounds.remove(path);
+                self.resized.retain(|(k, _, _, _), _| k != path);
+                self.file_meta.insert(path.to_string(), sig);
+            }
+        }
+        if !self.originals.contains_key(path) {
+            let Ok(bytes) = std::fs::read(path) else {
+                return false;
+            };
+            let Ok(decoded) = image::load_from_memory(&bytes) else {
+                return false;
+            };
+            if self.originals.len() >= 12 {
+                self.originals.clear();
+                self.content_bounds.clear();
+            }
+            self.originals.insert(path.to_string(), decoded.to_rgba8());
+        }
+        self.originals.contains_key(path)
+    }
+
+    /// Returns cached `(img_w, img_h, min_x, min_y, max_x, max_y)` for the visible non-transparent
+    /// pixels of an image on disk, recomputing only when the file changes.
+    pub fn visible_content_bounds(&mut self, path: &str) -> Option<CachedAlphaBounds> {
+        if !self.ensure_original_loaded(path) {
+            return None;
+        }
+        if !self.content_bounds.contains_key(path) {
+            let computed = self.originals.get(path).and_then(|img| {
+                compute_image_alpha_bounds(img, 12)
+                    .map(|(x0, y0, x1, y1)| (img.width(), img.height(), x0, y0, x1, y1))
+            });
+            self.content_bounds.insert(path.to_string(), computed);
+        }
+        self.content_bounds.get(path).copied().flatten()
     }
 
     pub fn get_or_resize_filtered(
@@ -543,25 +644,8 @@ impl PreviewImageCache {
         crop: (f32, f32, f32, f32),
         fast_scale: bool,
     ) -> Option<&RgbaImage> {
-        if path.is_empty() || dst_w == 0 || dst_h == 0 {
+        if path.is_empty() || dst_w == 0 || dst_h == 0 || !self.ensure_original_loaded(path) {
             return None;
-        }
-        // Reload automatically when dynamic frame files (e.g. Browser Source latest PNG) change on disk.
-        if let Ok(meta) = std::fs::metadata(path) {
-            let sig = (meta.modified().ok(), meta.len());
-            if self.file_meta.get(path) != Some(&sig) {
-                self.originals.remove(path);
-                self.resized.retain(|(k, _, _, _), _| k != path);
-                self.file_meta.insert(path.to_string(), sig);
-            }
-        }
-        if !self.originals.contains_key(path) {
-            let bytes = std::fs::read(path).ok()?;
-            let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
-            if self.originals.len() >= 12 {
-                self.originals.clear();
-            }
-            self.originals.insert(path.to_string(), decoded);
         }
         let orig = self.originals.get(path)?;
         let src_rect = compute_cropped_source_rect(
@@ -2469,6 +2553,25 @@ mod tests {
         assert_eq!(
             res.image.pixels[50 * 640 + 50],
             Color32::from_rgb(30, 180, 240)
+        );
+    }
+
+    #[test]
+    fn compute_image_alpha_bounds_detects_tight_visible_region_and_ignores_transparent() {
+        let empty = RgbaImage::from_pixel(800, 600, Rgba([0, 0, 0, 0]));
+        assert_eq!(compute_image_alpha_bounds(&empty, 12), None);
+
+        let mut img = RgbaImage::from_pixel(800, 600, Rgba([0, 0, 0, 0]));
+        // Low-alpha speck (< 12) must be ignored
+        img.put_pixel(10, 10, Rgba([255, 255, 255, 5]));
+        for y in 20..410 {
+            for x in 120..680 {
+                img.put_pixel(x, y, Rgba([100, 200, 50, 255]));
+            }
+        }
+        assert_eq!(
+            compute_image_alpha_bounds(&img, 12),
+            Some((120, 20, 680, 410))
         );
     }
 

@@ -45,6 +45,149 @@ pub fn default_browser_source_dimensions(canvas_w: i32, canvas_h: i32) -> (u32, 
     }
 }
 
+/// Non-transparent pixel bounding box measured from a Browser Source's `_latest.png`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserContentBounds {
+    pub layer_id: String,
+    pub img_w: u32,
+    pub img_h: u32,
+    pub min_x: u32,
+    pub min_y: u32,
+    pub max_x: u32,
+    pub max_y: u32,
+}
+
+pub fn browser_auto_fit_enabled(layer: &ObsLayer) -> bool {
+    layer
+        .payload
+        .get("autoFitBounds")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Fits a Browser Source's crop and canvas box tightly around its visible non-transparent content
+/// while keeping every visible pixel locked at the exact same screen position and scale.
+/// On first visible content it trims empty transparent margins; on later frames it only expands
+/// (monotonic union) so animations or taller/wider alerts are never clipped.
+pub fn apply_browser_auto_fit_bounds(layer: &mut ObsLayer, bounds: &BrowserContentBounds) -> bool {
+    if layer.kind != LayerKind::Browser || !browser_auto_fit_enabled(layer) {
+        return false;
+    }
+    if bounds.img_w < 32
+        || bounds.img_h < 32
+        || bounds.max_x <= bounds.min_x
+        || bounds.max_y <= bounds.min_y
+    {
+        return false;
+    }
+
+    let src_w = layer.source_width.max(1.0);
+    let src_h = layer.source_height.max(1.0);
+    let sx = src_w / bounds.img_w as f32;
+    let sy = src_h / bounds.img_h as f32;
+    let fx0 = (bounds.min_x as f32 * sx).clamp(0.0, src_w);
+    let fy0 = (bounds.min_y as f32 * sy).clamp(0.0, src_h);
+    let fx1 = (bounds.max_x as f32 * sx).clamp(fx0, src_w);
+    let fy1 = (bounds.max_y as f32 * sy).clamp(fy0, src_h);
+
+    // Ignore thin transient bars/glints (e.g. a 5px loading bar before the video appears).
+    if (fx1 - fx0) < 24.0 || (fy1 - fy0) < 24.0 {
+        return false;
+    }
+
+    const PAD_PX: f32 = 8.0;
+    let want_l = (fx0 - PAD_PX).max(0.0).floor();
+    let want_t = (fy0 - PAD_PX).max(0.0).floor();
+    let want_r = (src_w - (fx1 + PAD_PX)).max(0.0).floor();
+    let want_b = (src_h - (fy1 + PAD_PX)).max(0.0).floor();
+    if (src_w - want_l - want_r) < 24.0 || (src_h - want_t - want_b) < 24.0 {
+        return false;
+    }
+
+    let is_uncropped = layer.crop_left < 0.5
+        && layer.crop_top < 0.5
+        && layer.crop_right < 0.5
+        && layer.crop_bottom < 0.5;
+
+    let (new_l, new_t, new_r, new_b) = if is_uncropped {
+        // Leave near-full-canvas overlays uncropped.
+        if (want_l + want_r) < 16.0 && (want_t + want_b) < 16.0 {
+            return false;
+        }
+        (want_l, want_t, want_r, want_b)
+    } else {
+        // Monotonic expand-only union so taller/wider overlays are never clipped.
+        let nl = layer.crop_left.min(want_l);
+        let nt = layer.crop_top.min(want_t);
+        let nr = layer.crop_right.min(want_r);
+        let nb = layer.crop_bottom.min(want_b);
+        if (layer.crop_left - nl).abs() < 1.0
+            && (layer.crop_top - nt).abs() < 1.0
+            && (layer.crop_right - nr).abs() < 1.0
+            && (layer.crop_bottom - nb).abs() < 1.0
+        {
+            return false;
+        }
+        (nl, nt, nr, nb)
+    };
+
+    apply_crop_preserving_visual_position(layer, new_l, new_t, new_r, new_b)
+}
+
+/// Resets a layer's crop to zero while preserving the current visual scale and pixel alignment.
+pub fn reset_layer_crop_preserving_visual_position(layer: &mut ObsLayer) -> bool {
+    if layer.crop_left < 0.5
+        && layer.crop_top < 0.5
+        && layer.crop_right < 0.5
+        && layer.crop_bottom < 0.5
+    {
+        return false;
+    }
+    apply_crop_preserving_visual_position(layer, 0.0, 0.0, 0.0, 0.0)
+}
+
+fn apply_crop_preserving_visual_position(
+    layer: &mut ObsLayer,
+    new_l: f32,
+    new_t: f32,
+    new_r: f32,
+    new_b: f32,
+) -> bool {
+    let src_w = layer.source_width.max(1.0);
+    let src_h = layer.source_height.max(1.0);
+    let old_clipped_w = (src_w - layer.crop_left - layer.crop_right).max(1.0);
+    let old_clipped_h = (src_h - layer.crop_top - layer.crop_bottom).max(1.0);
+    let new_clipped_w = (src_w - new_l - new_r).max(1.0);
+    let new_clipped_h = (src_h - new_t - new_b).max(1.0);
+
+    let scale_x = layer.width / old_clipped_w;
+    let scale_y = layer.height / old_clipped_h;
+    if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+        return false;
+    }
+
+    let dx = if layer.flip_h {
+        (new_r - layer.crop_right) * scale_x
+    } else {
+        (new_l - layer.crop_left) * scale_x
+    };
+    let dy = if layer.flip_v {
+        (new_b - layer.crop_bottom) * scale_y
+    } else {
+        (new_t - layer.crop_top) * scale_y
+    };
+
+    layer.x = (layer.x + dx).round();
+    layer.y = (layer.y + dy).round();
+    layer.width = (new_clipped_w * scale_x).round().max(32.0);
+    layer.height = (new_clipped_h * scale_y).round().max(32.0);
+    layer.crop_left = new_l;
+    layer.crop_top = new_t;
+    layer.crop_right = new_r;
+    layer.crop_bottom = new_b;
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerKind {
     Monitor,

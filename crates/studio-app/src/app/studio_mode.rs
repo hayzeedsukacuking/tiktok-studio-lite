@@ -853,6 +853,30 @@ impl StudioLiteApp {
                         tr.started_at = Some(Instant::now());
                     }
                 }
+                WorkerMsg::BrowserContentBoundsReady(bounds_list) => {
+                    if self.active_drag.is_some() {
+                        continue;
+                    }
+                    let mut updated_layers = Vec::new();
+                    for b in &bounds_list {
+                        if let Some(layer) = self
+                            .active_scene_mut()
+                            .layers
+                            .iter_mut()
+                            .find(|l| l.id == b.layer_id && l.kind == LayerKind::Browser)
+                            && apply_browser_auto_fit_bounds(layer, b)
+                        {
+                            updated_layers.push(layer.clone());
+                        }
+                    }
+                    if !updated_layers.is_empty() {
+                        self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+                        for updated in updated_layers {
+                            self.push_single_layer_transform(&updated);
+                        }
+                        self.save_profile();
+                    }
+                }
                 WorkerMsg::AudioPeaksUpdated(peaks) => {
                     self.audio_peaks = peaks;
                 }

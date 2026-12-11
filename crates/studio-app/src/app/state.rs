@@ -124,6 +124,7 @@ pub(super) enum WorkerMsg {
         scene_gen: u64,
         image: ColorImage,
     },
+    BrowserContentBoundsReady(Vec<BrowserContentBounds>),
     AudioPeaksUpdated(HashMap<String, [f32; 2]>),
     ImageFilePicked {
         for_edit_layer_id: Option<String>,
@@ -557,6 +558,8 @@ pub(super) fn spawn_preview_worker(
             let mut last_mediasdk_snap = Instant::now() - Duration::from_secs(10);
             let mut last_preview_sig: Option<(u64, usize, usize, u64)> = None;
             let mut last_program_sig: Option<(u64, usize, usize, u64)> = None;
+            type BoundsCacheVal = ((i32, i32, i32, i32), (u32, u32, u32, u32, u32, u32));
+            let mut last_browser_bounds: HashMap<String, BoundsCacheVal> = HashMap::new();
             while let Ok(job) = job_rx.recv() {
                 let (req_w, req_h) = job
                     .target_phys_size
@@ -692,6 +695,50 @@ pub(super) fn spawn_preview_worker(
                         sent_any = true;
                     }
                 }
+                if !job.is_dragging
+                    && job
+                        .layers
+                        .iter()
+                        .any(|l| l.visible && l.kind == LayerKind::Browser)
+                    && let Ok(mut guard) = cache.lock()
+                {
+                    let mut changed_bounds = Vec::new();
+                    for layer in &job.layers {
+                        if !layer.visible
+                            || layer.kind != LayerKind::Browser
+                            || !browser_auto_fit_enabled(layer)
+                        {
+                            continue;
+                        }
+                        let path = browser_frame_latest_path(&job.userdata_dir, &layer.id);
+                        let path_str = path.to_string_lossy();
+                        if let Some(b) = guard.visible_content_bounds(path_str.as_ref()) {
+                            let crop_key = (
+                                layer.crop_left.round() as i32,
+                                layer.crop_top.round() as i32,
+                                layer.crop_right.round() as i32,
+                                layer.crop_bottom.round() as i32,
+                            );
+                            if last_browser_bounds.get(&layer.id) != Some(&(crop_key, b)) {
+                                last_browser_bounds.insert(layer.id.clone(), (crop_key, b));
+                                changed_bounds.push(BrowserContentBounds {
+                                    layer_id: layer.id.clone(),
+                                    img_w: b.0,
+                                    img_h: b.1,
+                                    min_x: b.2,
+                                    min_y: b.3,
+                                    max_x: b.4,
+                                    max_y: b.5,
+                                });
+                            }
+                        }
+                    }
+                    if !changed_bounds.is_empty() {
+                        let _ = tx.send(WorkerMsg::BrowserContentBoundsReady(changed_bounds));
+                        sent_any = true;
+                    }
+                }
+
                 inflight.store(false, Ordering::SeqCst);
                 if sent_any {
                     egui_ctx.request_repaint();
