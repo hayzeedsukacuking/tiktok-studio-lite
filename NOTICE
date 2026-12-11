@@ -1,0 +1,55 @@
+TikTok LIVE Studio Lite
+Copyright (c) 2026 hayzeedsukacuking
+Original Source Repository: https://github.com/hayzeedsukacuking/tiktok-studio-lite
+
+===============================================================================
+MANDATORY ATTRIBUTION AND DERIVATIVE SOURCE REQUIREMENT (GPL-3.0 SECTION 7(b))
+===============================================================================
+
+This program is free software licensed under the GNU General Public License
+version 3.0 (GPL-3.0-only). Pursuant to Section 7(b) of the GNU General Public
+License v3.0, the following additional preservation and attribution requirements
+apply to all copies, forks, modifications, translations, ports to other
+programming languages or frameworks, and redistributions (in source or binary
+form):
+
+1. Preservation of Notices: You must retain this NOTICE file and the accompanying
+   LICENSE file intact in every copy, fork, port, or derivative distribution.
+2. Explicit Source Attribution: Any fork, modified version, or port derived in
+   whole or in part from this project (including ports of its streaming
+   algorithms, Protobuf RPC codec, headless runtime staging, or UI architecture)
+   must prominently credit the original author ("hayzeedsukacuking") and include
+   a direct, clickable link to the original source code repository:
+   https://github.com/hayzeedsukacuking/tiktok-studio-lite
+   in its primary README, user documentation, and any "About" screen or CLI
+   banner displayed to end users.
+3. Open Source Obligation on Forks and Ports: Under Sections 4, 5, and 6 of
+   GPL-3.0, if you distribute any modified version, fork, or binary built from
+   or derived from this source code, you must also make the complete
+   corresponding source code publicly available under GPL-3.0.
+
+-------------------------------------------------------------------------------
+THIRD-PARTY RUNTIME AND TRADEMARK NOTICE
+-------------------------------------------------------------------------------
+
+This repository contains only original Rust, JavaScript, Python, and PowerShell
+source code. It does not include, package, or redistribute any proprietary
+executables, libraries (.dll / .node), bundles, or assets owned by TikTok or
+ByteDance Ltd. At runtime, this software interoperates in read-only mode with a
+user's locally installed copy of TikTok LIVE Studio (target build 1.41.2).
+"TikTok" and "TikTok LIVE Studio" are trademarks of their respective owners.
+This project is independent and is not affiliated with, sponsored by, or
+endorsed by TikTok or ByteDance Ltd.
+
+-------------------------------------------------------------------------------
+DISCLAIMER OF LIABILITY AND ASSUMPTION OF RISK
+-------------------------------------------------------------------------------
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND (SEE SECTIONS 15
+AND 16 OF THE GNU GENERAL PUBLIC LICENSE V3.0). THE ORIGINAL AUTHOR
+("hayzeedsukacuking") AND CONTRIBUTORS ACCEPT NO RESPONSIBILITY OR LIABILITY FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, ACCOUNT RESTRICTIONS,
+SUSPENSIONS, STREAM INTERRUPTIONS, DATA LOSS, OR OTHER OUTCOMES ARISING FROM THE
+USE OR MISUSE OF THIS PROJECT. BY DOWNLOADING, BUILDING, OR RUNNING THIS
+SOFTWARE, YOU ACKNOWLEDGE ALL ASSOCIATED RISKS AND ASSUME FULL PERSONAL
+RESPONSIBILITY FOR YOUR USE.
