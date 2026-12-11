@@ -1857,7 +1857,8 @@ pub fn compose_local_obs_preview(
             | LayerKind::Color
             | LayerKind::Text
             | LayerKind::ImageSlideshow
-            | LayerKind::Browser => {
+            | LayerKind::Browser
+            | LayerKind::AlertBox => {
                 if let Some(resized) = image_cache.get_or_resize_catmull_rom(
                     &layer.image_path,
                     dst_w as u32,

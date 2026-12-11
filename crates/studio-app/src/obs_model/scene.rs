@@ -12,6 +12,7 @@ pub enum LayerKind {
     Camera,
     MobileCast,
     Browser,
+    AlertBox,
     Image,
     Media,
     Color,
@@ -30,6 +31,7 @@ impl LayerKind {
             Self::Camera => "camera",
             Self::MobileCast => "mobile_cast",
             Self::Browser => "browser",
+            Self::AlertBox => "alert_box",
             Self::Image => "image",
             Self::Media => "media",
             Self::Color => "color",
@@ -48,6 +50,7 @@ impl LayerKind {
             Self::Camera => "Camera",
             Self::MobileCast => "Mobile",
             Self::Browser => "Browser",
+            Self::AlertBox => "Alert",
             Self::Image => "Image",
             Self::Media => "Media",
             Self::Color => "Color",
@@ -66,6 +69,7 @@ impl LayerKind {
             Self::Camera => "Video Capture Device",
             Self::MobileCast => "Mobile Cast (iOS / Android)",
             Self::Browser => "Browser",
+            Self::AlertBox => "Alert Box (Follow / Gift / Share)",
             Self::Image => "Image",
             Self::Media => "Media Source",
             Self::Color => "Color Source",
@@ -293,6 +297,22 @@ pub struct ObsLayer {
     pub slideshow_index: usize,
     #[serde(default)]
     pub nested_scene_id: String,
+    #[serde(default = "default_true")]
+    pub alert_show_follow: bool,
+    #[serde(default = "default_true")]
+    pub alert_show_gift: bool,
+    #[serde(default = "default_true")]
+    pub alert_show_share: bool,
+    #[serde(default = "default_alert_duration_sec")]
+    pub alert_duration_sec: f32,
+    #[serde(default)]
+    pub alert_light_card: bool,
+    #[serde(default)]
+    pub alert_preview_always: bool,
+}
+
+fn default_alert_duration_sec() -> f32 {
+    5.0
 }
 
 impl Default for ObsLayer {
@@ -346,6 +366,12 @@ impl Default for ObsLayer {
             slideshow_loop: true,
             slideshow_index: 0,
             nested_scene_id: String::new(),
+            alert_show_follow: true,
+            alert_show_gift: true,
+            alert_show_share: true,
+            alert_duration_sec: default_alert_duration_sec(),
+            alert_light_card: false,
+            alert_preview_always: false,
         }
     }
 }

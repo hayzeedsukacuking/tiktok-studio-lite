@@ -3070,7 +3070,13 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     };
   }
 
-  if (kind === 'image' || kind === 'color' || kind === 'text' || kind === 'slideshow') {
+  if (
+    kind === 'image' ||
+    kind === 'color' ||
+    kind === 'text' ||
+    kind === 'slideshow' ||
+    kind === 'alert_box'
+  ) {
     const filePath = String(layer.imagePath || payload.path || '');
     if (!filePath || !fs.existsSync(filePath)) {
       throw new Error(`Image file not found: ${filePath}`);

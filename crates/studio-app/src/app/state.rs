@@ -923,8 +923,13 @@ pub struct StudioLiteApp {
     pub(super) live_chat_sending: bool,
     pub(super) avatar_worker_tx: mpsc::SyncSender<(Arc<BridgeClient>, String, Vec<String>)>,
     pub(super) avatar_textures: HashMap<String, TextureHandle>,
+    pub(super) avatar_raw_images: HashMap<String, image::RgbaImage>,
     pub(super) avatar_pending: HashSet<String>,
     pub(super) avatar_failed: HashMap<String, (Instant, u8)>,
+    pub(super) alert_queue: VecDeque<LiveFeedItem>,
+    pub(super) active_alert: Option<(LiveFeedItem, Instant)>,
+    pub(super) alert_render_slot: u8,
+    pub(super) alert_last_rendered_key: HashMap<String, String>,
     // Standalone Engine Status & Direct TikTok CDN Updater
     pub(super) engine_version: Option<String>,
     pub(super) engine_standalone: bool,
@@ -951,6 +956,11 @@ pub struct StudioLiteApp {
     pub(super) add_source_browser_fps: u32,
     pub(super) add_source_browser_muted: bool,
     pub(super) add_source_browser_css: String,
+    pub(super) add_source_alert_follow: bool,
+    pub(super) add_source_alert_gift: bool,
+    pub(super) add_source_alert_share: bool,
+    pub(super) add_source_alert_duration: f32,
+    pub(super) add_source_alert_light: bool,
     pub(super) _win_timer_guard: WinMultimediaTimerGuard,
 }
 
@@ -1189,8 +1199,13 @@ impl StudioLiteApp {
             live_chat_sending: false,
             avatar_worker_tx,
             avatar_textures: HashMap::new(),
+            avatar_raw_images: HashMap::new(),
             avatar_pending: HashSet::new(),
             avatar_failed: HashMap::new(),
+            alert_queue: VecDeque::new(),
+            active_alert: None,
+            alert_render_slot: 0,
+            alert_last_rendered_key: HashMap::new(),
             engine_version: staged_runtime_version(&project_root),
             engine_standalone: is_standalone_runtime_ready(&project_root),
             engine_bootstrap_open: false,
@@ -1216,6 +1231,11 @@ impl StudioLiteApp {
             add_source_browser_fps: 20,
             add_source_browser_muted: false,
             add_source_browser_css: String::new(),
+            add_source_alert_follow: true,
+            add_source_alert_gift: true,
+            add_source_alert_share: true,
+            add_source_alert_duration: 5.0,
+            add_source_alert_light: false,
             _win_timer_guard: win_timer_guard,
         };
 
@@ -1823,9 +1843,289 @@ impl StudioLiteApp {
                     return true;
                 }
             }
+            LayerKind::AlertBox => {
+                let path = gen_dir.join(format!("alert_{}_0.png", layer.id));
+                let res = if layer.alert_preview_always {
+                    let sample = Self::sample_alert_item(LiveFeedKind::Follow);
+                    render_alert_box_png(
+                        &path,
+                        &AlertCardSpec {
+                            kind: AlertKind::Follow,
+                            username: &sample.username,
+                            body_text: "New follower! Followed your channel",
+                            count: 1,
+                            diamonds: 0,
+                            light_card: layer.alert_light_card,
+                            avatar: None,
+                        },
+                    )
+                } else {
+                    render_transparent_alert_png(&path)
+                };
+                if let Ok((rw, rh)) = res {
+                    let p_str = path.to_string_lossy().into_owned();
+                    if let Ok(mut cache) = image_cache.lock() {
+                        cache.invalidate_path(&p_str);
+                    }
+                    layer.image_path = p_str.clone();
+                    layer.source_key = p_str.clone();
+                    layer.payload = json!({ "path": p_str });
+                    layer.source_width = rw as f32;
+                    layer.source_height = rh as f32;
+                    return true;
+                }
+            }
             _ => {}
         }
         false
+    }
+
+    pub(super) fn sample_alert_item(kind: LiveFeedKind) -> LiveFeedItem {
+        match kind {
+            LiveFeedKind::Gift => LiveFeedItem {
+                id: "900002".into(),
+                kind: LiveFeedKind::Gift,
+                user_id: String::new(),
+                username: "ZallGaming".into(),
+                display_id: "zallgaming".into(),
+                text: "Sent Rose x5".into(),
+                gift_id: "5655".into(),
+                gift_name: "Rose".into(),
+                group_id: String::new(),
+                count: 5,
+                diamonds: 5,
+                repeat_end: true,
+                avatar_url: String::new(),
+                avatar_fallback_urls: Vec::new(),
+                is_follower: true,
+                badge_level: 12,
+                fan_tier: String::new(),
+            },
+            LiveFeedKind::Share => LiveFeedItem {
+                id: "900003".into(),
+                kind: LiveFeedKind::Share,
+                user_id: String::new(),
+                username: "ZallGaming".into(),
+                display_id: "zallgaming".into(),
+                text: "Shared the LIVE stream!".into(),
+                gift_id: String::new(),
+                gift_name: String::new(),
+                group_id: String::new(),
+                count: 1,
+                diamonds: 0,
+                repeat_end: true,
+                avatar_url: String::new(),
+                avatar_fallback_urls: Vec::new(),
+                is_follower: false,
+                badge_level: 0,
+                fan_tier: String::new(),
+            },
+            _ => LiveFeedItem {
+                id: "900001".into(),
+                kind: LiveFeedKind::Follow,
+                user_id: String::new(),
+                username: "ZallGaming".into(),
+                display_id: "zallgaming".into(),
+                text: "Followed your channel".into(),
+                gift_id: String::new(),
+                gift_name: String::new(),
+                group_id: String::new(),
+                count: 1,
+                diamonds: 0,
+                repeat_end: true,
+                avatar_url: String::new(),
+                avatar_fallback_urls: Vec::new(),
+                is_follower: true,
+                badge_level: 0,
+                fan_tier: String::new(),
+            },
+        }
+    }
+
+    pub(super) fn enqueue_alert_item(&mut self, item: LiveFeedItem) {
+        if self.alert_queue.len() >= 32 {
+            self.alert_queue.pop_front();
+        }
+        self.alert_queue.push_back(item);
+    }
+
+    pub(super) fn trigger_test_alert(&mut self, kind: LiveFeedKind) {
+        let mut item = Self::sample_alert_item(kind);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        item.id = stamp.to_string();
+        self.active_alert = Some((item, Instant::now()));
+        self.alert_last_rendered_key.clear();
+    }
+
+    pub(super) fn tick_alert_box_layers(&mut self) {
+        let max_dur_secs = self
+            .active_scene()
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::AlertBox)
+            .map(|l| l.alert_duration_sec.clamp(2.0, 15.0))
+            .fold(0.0_f32, f32::max);
+
+        if max_dur_secs <= 0.0 {
+            // No AlertBox layer in active scene; expire stale queue cheaply.
+            if let Some((_, started)) = &self.active_alert
+                && started.elapsed() >= Duration::from_secs(5)
+            {
+                self.active_alert = None;
+            }
+            return;
+        }
+
+        if let Some((_, started)) = &self.active_alert
+            && started.elapsed() >= Duration::from_secs_f32(max_dur_secs)
+        {
+            self.active_alert = None;
+        }
+        if self.active_alert.is_none()
+            && let Some(next) = self.alert_queue.pop_front()
+        {
+            self.active_alert = Some((next, Instant::now()));
+        }
+
+        let gen_dir = self.generated_assets_dir();
+        let active_item = self.active_alert.as_ref().map(|(it, _)| it.clone());
+        let layer_metas: Vec<(String, bool, bool, bool, bool, bool)> = self
+            .active_scene()
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::AlertBox)
+            .map(|l| {
+                (
+                    l.id.clone(),
+                    l.alert_show_follow,
+                    l.alert_show_gift,
+                    l.alert_show_share,
+                    l.alert_light_card,
+                    l.alert_preview_always,
+                )
+            })
+            .collect();
+
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for (layer_id, show_follow, show_gift, show_share, light_card, preview_always) in
+            layer_metas
+        {
+            let matched = active_item.as_ref().filter(|it| match it.kind {
+                LiveFeedKind::Follow => show_follow,
+                LiveFeedKind::Gift => show_gift,
+                LiveFeedKind::Share => show_share,
+                _ => false,
+            });
+            let preview_fallback = if matched.is_none() && preview_always {
+                Some(Self::sample_alert_item(LiveFeedKind::Follow))
+            } else {
+                None
+            };
+            let display_item = matched.or(preview_fallback.as_ref());
+
+            let has_avatar = display_item
+                .map(|it| {
+                    !it.avatar_url.is_empty() && self.avatar_raw_images.contains_key(&it.avatar_url)
+                })
+                .unwrap_or(false);
+            let render_key = match display_item {
+                Some(it) => format!(
+                    "show:{}:{:?}:{}:{}:{}:{}",
+                    it.id, it.kind, it.count, it.diamonds, light_card, has_avatar
+                ),
+                None => format!("empty:{light_card}"),
+            };
+            if self.alert_last_rendered_key.get(&layer_id) == Some(&render_key) {
+                continue;
+            }
+
+            self.alert_render_slot = 1 - self.alert_render_slot;
+            let out_path =
+                gen_dir.join(format!("alert_{}_{}.png", layer_id, self.alert_render_slot));
+            let render_ok = match display_item {
+                Some(it) => {
+                    let (alert_kind, body_text) = match it.kind {
+                        LiveFeedKind::Gift => {
+                            let body = if it.diamonds > 0 {
+                                format!(
+                                    "Sent {} x{} ({} diamonds)",
+                                    it.gift_name, it.count, it.diamonds
+                                )
+                            } else {
+                                format!("Sent {} x{}", it.gift_name, it.count)
+                            };
+                            (AlertKind::Gift, body)
+                        }
+                        LiveFeedKind::Share => {
+                            (AlertKind::Share, "Shared the LIVE stream!".to_string())
+                        }
+                        _ => (
+                            AlertKind::Follow,
+                            "New follower! Followed your channel".to_string(),
+                        ),
+                    };
+                    let av_img = if it.avatar_url.is_empty() {
+                        None
+                    } else {
+                        self.avatar_raw_images.get(&it.avatar_url)
+                    };
+                    render_alert_box_png(
+                        &out_path,
+                        &AlertCardSpec {
+                            kind: alert_kind,
+                            username: &it.username,
+                            body_text: &body_text,
+                            count: it.count,
+                            diamonds: it.diamonds,
+                            light_card,
+                            avatar: av_img,
+                        },
+                    )
+                    .is_ok()
+                }
+                None => render_transparent_alert_png(&out_path).is_ok(),
+            };
+
+            if render_ok {
+                let p_str = out_path.to_string_lossy().into_owned();
+                if let Ok(mut cache) = self.local_image_cache.lock() {
+                    cache.invalidate_path(&p_str);
+                }
+                self.alert_last_rendered_key
+                    .insert(layer_id.clone(), render_key);
+                updates.push((layer_id, p_str));
+            }
+        }
+
+        if updates.is_empty() {
+            return;
+        }
+        for (layer_id, p_str) in &updates {
+            if let Some(layer) = self
+                .active_scene_mut()
+                .layers
+                .iter_mut()
+                .find(|l| l.id == *layer_id)
+            {
+                layer.image_path = p_str.clone();
+                layer.source_key = p_str.clone();
+                layer.payload = json!({ "path": p_str });
+            }
+        }
+        if let Some(client) = self.bridge.clone() {
+            thread::spawn(move || {
+                for (layer_id, p_str) in updates {
+                    let _ = client.call(
+                        "mediasdk.setImageFile",
+                        json!({ "clientId": layer_id, "path": p_str }),
+                        Duration::from_secs(3),
+                    );
+                }
+            });
+        }
     }
 
     pub(super) fn transition_bridge_json(&self) -> Value {

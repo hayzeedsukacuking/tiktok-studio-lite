@@ -28,6 +28,7 @@ pub enum ObsIcon {
     Camera,
     Phone,
     Browser,
+    AlertBox,
     Image,
     Slideshow,
     Media,
@@ -43,7 +44,7 @@ pub enum ObsIcon {
 
 impl ObsIcon {
     #[cfg(test)]
-    pub const ALL: [ObsIcon; 31] = [
+    pub const ALL: [ObsIcon; 32] = [
         Self::Plus,
         Self::Trash,
         Self::Gear,
@@ -64,6 +65,7 @@ impl ObsIcon {
         Self::Camera,
         Self::Phone,
         Self::Browser,
+        Self::AlertBox,
         Self::Image,
         Self::Slideshow,
         Self::Media,
@@ -85,6 +87,7 @@ impl ObsIcon {
             LayerKind::Camera => Self::Camera,
             LayerKind::MobileCast => Self::Phone,
             LayerKind::Browser => Self::Browser,
+            LayerKind::AlertBox => Self::AlertBox,
             LayerKind::Image => Self::Image,
             LayerKind::ImageSlideshow => Self::Slideshow,
             LayerKind::Media => Self::Media,
@@ -557,6 +560,16 @@ fn eval_icon_sdf(icon: ObsIcon, x: f32, y: f32) -> IconSample {
             let oval = (Pt(p.0 * 1.95, p.1).len() - 0.72).abs() / 1.5 - 0.06;
             let clipped_oval = oval.max(globe);
             IconSample::with_fill(outer.min(eq).min(meridian_v).min(clipped_oval), globe)
+        }
+        ObsIcon::AlertBox => {
+            // Crisp notification bell icon
+            let dome = sd_round_box(p, Pt(0.0, -0.06), Pt(0.46, 0.48), 0.42);
+            let skirt = sd_round_box(p, Pt(0.0, 0.36), Pt(0.68, 0.10), 0.08);
+            let bell = dome.min(skirt);
+            let outline = bell.abs() - 0.08;
+            let top_pin = sd_circle(p, Pt(0.0, -0.64), 0.11);
+            let clapper = sd_circle(p, Pt(0.0, 0.62), 0.14);
+            IconSample::with_fill(outline.min(top_pin).min(clapper), bell)
         }
     }
 }

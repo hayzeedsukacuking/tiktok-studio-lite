@@ -3790,6 +3790,7 @@ impl StudioLiteApp {
             }
             if let Some(kind) = test_sound_kind {
                 play_live_alert_sound(kind, &self.project_root, &self.profile.live_feed_settings);
+                self.trigger_test_alert(kind);
             }
             if let Some(kind) = pick_sound_kind {
                 self.spawn_native_sound_picker(kind);

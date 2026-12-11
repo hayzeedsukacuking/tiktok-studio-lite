@@ -1,6 +1,27 @@
 use image::{Rgba, RgbaImage};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    Follow,
+    Gift,
+    Share,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlertCardSpec<'a> {
+    pub kind: AlertKind,
+    pub username: &'a str,
+    pub body_text: &'a str,
+    pub count: u64,
+    pub diamonds: u64,
+    pub light_card: bool,
+    pub avatar: Option<&'a RgbaImage>,
+}
+
+pub const ALERT_BOX_DEFAULT_W: u32 = 760;
+pub const ALERT_BOX_DEFAULT_H: u32 = 148;
+
 #[derive(Debug, Clone)]
 pub struct TextRenderSpec {
     pub text: String,
@@ -85,6 +106,548 @@ fn fallback_text_box(bg: [u8; 4]) -> (RgbaImage, u32, u32) {
     (RgbaImage::from_pixel(320, 96, Rgba(rgba)), 320, 96)
 }
 
+/// Writes a fully transparent placeholder PNG for an idle Alert Box source.
+pub fn render_transparent_alert_png(out_path: &Path) -> Result<(u32, u32), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create alert dir: {e}"))?;
+    }
+    let img = RgbaImage::from_pixel(ALERT_BOX_DEFAULT_W, ALERT_BOX_DEFAULT_H, Rgba([0, 0, 0, 0]));
+    img.save(out_path)
+        .map_err(|e| format!("Failed to save transparent alert PNG: {e}"))?;
+    Ok((ALERT_BOX_DEFAULT_W, ALERT_BOX_DEFAULT_H))
+}
+
+struct AlertPalette {
+    ribbon_top: [u8; 3],
+    ribbon_bot: [u8; 3],
+    ribbon_tail: [u8; 3],
+    frame_outer: [u8; 3],
+    frame_corner_dark: [u8; 3],
+    avatar_bg: [u8; 3],
+    avatar_fg: [u8; 3],
+}
+
+fn alert_palette(kind: AlertKind) -> AlertPalette {
+    // Exact RGB palettes from Live Feed tactical cards (docks.rs::live_feed_card_palette)
+    match kind {
+        AlertKind::Follow => AlertPalette {
+            ribbon_top: [146, 212, 34],
+            ribbon_bot: [86, 138, 10],
+            ribbon_tail: [62, 104, 8],
+            frame_outer: [118, 178, 20],
+            frame_corner_dark: [76, 122, 12],
+            avatar_bg: [28, 48, 20],
+            avatar_fg: [224, 252, 168],
+        },
+        AlertKind::Gift => AlertPalette {
+            ribbon_top: [232, 162, 28],
+            ribbon_bot: [168, 98, 10],
+            ribbon_tail: [124, 70, 6],
+            frame_outer: [198, 124, 16],
+            frame_corner_dark: [138, 82, 10],
+            avatar_bg: [54, 34, 14],
+            avatar_fg: [254, 240, 138],
+        },
+        AlertKind::Share => AlertPalette {
+            ribbon_top: [36, 174, 206],
+            ribbon_bot: [18, 114, 142],
+            ribbon_tail: [12, 82, 106],
+            frame_outer: [26, 142, 174],
+            frame_corner_dark: [16, 94, 120],
+            avatar_bg: [16, 42, 56],
+            avatar_fg: [186, 230, 253],
+        },
+    }
+}
+
+fn blend_rgba(img: &mut RgbaImage, x: i32, y: i32, rgba: [u8; 4]) {
+    if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 || rgba[3] == 0 {
+        return;
+    }
+    let dst = img.get_pixel_mut(x as u32, y as u32);
+    let sa = rgba[3] as f32 / 255.0;
+    let da = dst.0[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-5 {
+        *dst = Rgba([0, 0, 0, 0]);
+        return;
+    }
+    let out_r = (rgba[0] as f32 * sa + dst.0[0] as f32 * da * (1.0 - sa)) / out_a;
+    let out_g = (rgba[1] as f32 * sa + dst.0[1] as f32 * da * (1.0 - sa)) / out_a;
+    let out_b = (rgba[2] as f32 * sa + dst.0[2] as f32 * da * (1.0 - sa)) / out_a;
+    *dst = Rgba([
+        out_r.round().clamp(0.0, 255.0) as u8,
+        out_g.round().clamp(0.0, 255.0) as u8,
+        out_b.round().clamp(0.0, 255.0) as u8,
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]);
+}
+
+fn fill_rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(img.width() as i32);
+    let y1 = (y + h).min(img.height() as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_rgba(img, px, py, rgba);
+        }
+    }
+}
+
+fn stroke_rect_inside(
+    img: &mut RgbaImage,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    thickness: i32,
+    rgba: [u8; 4],
+) {
+    let t = thickness.max(1);
+    fill_rect(img, x, y, w, t, rgba);
+    fill_rect(img, x, y + h - t, w, t, rgba);
+    fill_rect(img, x, y + t, t, (h - 2 * t).max(0), rgba);
+    fill_rect(img, x + w - t, y + t, t, (h - 2 * t).max(0), rgba);
+}
+
+fn fill_triangle(
+    img: &mut RgbaImage,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    rgba: [u8; 4],
+) {
+    let min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
+    let max_x =
+        p0.0.max(p1.0)
+            .max(p2.0)
+            .ceil()
+            .min(img.width() as f32 - 1.0) as i32;
+    let min_y = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i32;
+    let max_y =
+        p0.1.max(p1.1)
+            .max(p2.1)
+            .ceil()
+            .min(img.height() as f32 - 1.0) as i32;
+    let edge = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| -> f32 {
+        (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
+    };
+    let area = edge(p0, p1, p2);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 };
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let p = (px as f32 + 0.5, py as f32 + 0.5);
+            if edge(p0, p1, p) * sign >= 0.0
+                && edge(p1, p2, p) * sign >= 0.0
+                && edge(p2, p0, p) * sign >= 0.0
+            {
+                blend_rgba(img, px, py, rgba);
+            }
+        }
+    }
+}
+
+fn draw_diamond_icon(img: &mut RgbaImage, cx: f32, cy: f32, r: f32, gold: bool) {
+    let top = (cx, cy - r);
+    let right = (cx + r * 0.88, cy);
+    let bot = (cx, cy + r);
+    let left = (cx - r * 0.88, cy);
+    let base = if gold {
+        [245, 158, 11, 255]
+    } else {
+        [108, 116, 236, 255]
+    };
+    let hi = if gold {
+        [254, 243, 199, 255]
+    } else {
+        [186, 196, 255, 255]
+    };
+    let lo = if gold {
+        [180, 83, 9, 255]
+    } else {
+        [72, 78, 198, 255]
+    };
+    fill_triangle(img, top, right, bot, base);
+    fill_triangle(img, top, bot, left, base);
+    fill_triangle(img, top, (cx + r * 0.2, cy - r * 0.05), left, hi);
+    fill_triangle(img, bot, right, (cx - r * 0.1, cy + r * 0.05), lo);
+}
+
+fn draw_heart_icon(img: &mut RgbaImage, cx: f32, cy: f32, r: f32) {
+    let base = [236, 72, 88, 255];
+    let min_x = (cx - r - 1.0).floor().max(0.0) as i32;
+    let max_x = (cx + r + 1.0).ceil().min(img.width() as f32 - 1.0) as i32;
+    let min_y = (cy - r - 1.0).floor().max(0.0) as i32;
+    let max_y = (cy + r + 1.0).ceil().min(img.height() as f32 - 1.0) as i32;
+    let r_lobe = r * 0.48;
+    let l_c = (cx - r * 0.42, cy - r * 0.24);
+    let r_c = (cx + r * 0.42, cy - r * 0.24);
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let d1 = (fx - l_c.0).hypot(fy - l_c.1);
+            let d2 = (fx - r_c.0).hypot(fy - r_c.1);
+            if d1 <= r_lobe || d2 <= r_lobe {
+                blend_rgba(img, px, py, base);
+            }
+        }
+    }
+    fill_triangle(
+        img,
+        (cx - r * 0.86, cy - r * 0.06),
+        (cx + r * 0.86, cy - r * 0.06),
+        (cx, cy + r * 0.92),
+        base,
+    );
+}
+
+/// Renders a Follow / Gift / Share alert card PNG matching the Live Feed tactical card design.
+pub fn render_alert_box_png(
+    out_path: &Path,
+    spec: &AlertCardSpec<'_>,
+) -> Result<(u32, u32), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create alert dir: {e}"))?;
+    }
+    let w = ALERT_BOX_DEFAULT_W;
+    let h = ALERT_BOX_DEFAULT_H;
+    let mut img = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
+    let pal = alert_palette(spec.kind);
+
+    let body_bg = if spec.light_card {
+        [244, 246, 249, 250]
+    } else {
+        [20, 24, 33, 244]
+    };
+    let body_fg = if spec.light_card {
+        [30, 36, 44, 255]
+    } else {
+        [238, 242, 248, 255]
+    };
+    let inner_gold = if spec.light_card {
+        [186, 158, 108, 255]
+    } else {
+        [148, 124, 82, 255]
+    };
+
+    // 1. Left tactical avatar frame (64x64) with 4 clean L-shaped corner brackets + gold bezel
+    let av_x = 18_i32;
+    let av_y = 32_i32;
+    let av_sz = 64_i32;
+    let bx0 = av_x - 7;
+    let by0 = av_y - 7;
+    let bx1 = av_x + av_sz + 7;
+    let by1 = av_y + av_sz + 7;
+    let arm = 14_i32;
+    let bt = 4_i32;
+    let frame_col = [
+        pal.frame_outer[0],
+        pal.frame_outer[1],
+        pal.frame_outer[2],
+        255,
+    ];
+    // Top-left
+    fill_rect(&mut img, bx0, by0, arm, bt, frame_col);
+    fill_rect(&mut img, bx0, by0, bt, arm, frame_col);
+    // Top-right
+    fill_rect(&mut img, bx1 - arm, by0, arm, bt, frame_col);
+    fill_rect(&mut img, bx1 - bt, by0, bt, arm, frame_col);
+    // Bottom-left
+    fill_rect(&mut img, bx0, by1 - bt, arm, bt, frame_col);
+    fill_rect(&mut img, bx0, by1 - arm, bt, arm, frame_col);
+    // Bottom-right
+    fill_rect(&mut img, bx1 - arm, by1 - bt, arm, bt, frame_col);
+    fill_rect(&mut img, bx1 - bt, by1 - arm, bt, arm, frame_col);
+
+    fill_rect(
+        &mut img,
+        av_x,
+        av_y,
+        av_sz,
+        av_sz,
+        [pal.avatar_bg[0], pal.avatar_bg[1], pal.avatar_bg[2], 255],
+    );
+    let inner_av_x = av_x + 4;
+    let inner_av_y = av_y + 4;
+    let inner_av_sz = (av_sz - 8) as u32;
+    if let Some(av) = spec.avatar {
+        let resized = image::imageops::resize(
+            av,
+            inner_av_sz,
+            inner_av_sz,
+            image::imageops::FilterType::CatmullRom,
+        );
+        for py in 0..inner_av_sz {
+            for px in 0..inner_av_sz {
+                blend_rgba(
+                    &mut img,
+                    inner_av_x + px as i32,
+                    inner_av_y + py as i32,
+                    resized.get_pixel(px, py).0,
+                );
+            }
+        }
+    } else {
+        let monogram: String = spec
+            .username
+            .chars()
+            .find(|c| c.is_ascii_alphanumeric())
+            .or_else(|| spec.username.chars().find(|c| c.is_alphanumeric()))
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "U".to_string());
+        #[cfg(target_os = "windows")]
+        win32_text::draw_text_onto(
+            &mut img,
+            &monogram,
+            "Segoe UI",
+            30,
+            true,
+            [pal.avatar_fg[0], pal.avatar_fg[1], pal.avatar_fg[2], 255],
+            av_x,
+            av_y,
+            av_sz,
+            av_sz,
+            true,
+        );
+    }
+    stroke_rect_inside(&mut img, av_x, av_y, av_sz, av_sz, 4, [206, 166, 56, 255]);
+    stroke_rect_inside(
+        &mut img,
+        av_x + 4,
+        av_y + 4,
+        av_sz - 8,
+        av_sz - 8,
+        2,
+        [12, 15, 22, 255],
+    );
+
+    // 2. Message body box with thick themed outer frame, bottom corner bars, champagne-gold inner frame
+    let body_x = 104_i32;
+    let body_y = 26_i32;
+    let body_w = (w as i32) - body_x - 10;
+    let body_h = (h as i32) - body_y - 10;
+    fill_rect(&mut img, body_x, body_y, body_w, body_h, body_bg);
+    stroke_rect_inside(&mut img, body_x, body_y, body_w, body_h, 6, frame_col);
+
+    let corner_bar_w = ((body_w as f32) * 0.14).clamp(36.0, 64.0) as i32;
+    let dark_col = [
+        pal.frame_corner_dark[0],
+        pal.frame_corner_dark[1],
+        pal.frame_corner_dark[2],
+        255,
+    ];
+    fill_rect(
+        &mut img,
+        body_x + 6,
+        body_y + body_h - 10,
+        corner_bar_w,
+        5,
+        dark_col,
+    );
+    fill_rect(
+        &mut img,
+        body_x + body_w - 6 - corner_bar_w,
+        body_y + body_h - 10,
+        corner_bar_w,
+        5,
+        dark_col,
+    );
+    stroke_rect_inside(
+        &mut img,
+        body_x + 11,
+        body_y + 11,
+        body_w - 22,
+        body_h - 22,
+        2,
+        inner_gold,
+    );
+
+    // 3. Body message text
+    #[cfg(target_os = "windows")]
+    win32_text::draw_text_onto(
+        &mut img,
+        spec.body_text,
+        "Segoe UI",
+        24,
+        false,
+        body_fg,
+        body_x + 28,
+        body_y + 38,
+        body_w - 52,
+        body_h - 48,
+        false,
+    );
+
+    // 4. Overlapping swallowtail header ribbon
+    let display_name: String = spec
+        .username
+        .trim()
+        .to_uppercase()
+        .chars()
+        .take(20)
+        .collect();
+    let display_name = if display_name.is_empty() {
+        "VIEWER".to_string()
+    } else {
+        display_name
+    };
+    let badge_text = match spec.kind {
+        AlertKind::Follow => "NEW".to_string(),
+        AlertKind::Gift => {
+            if spec.diamonds > 0 {
+                format!("{}  x{}", spec.diamonds, spec.count.max(1))
+            } else {
+                format!("x{}", spec.count.max(1))
+            }
+        }
+        AlertKind::Share => "SHARE".to_string(),
+    };
+
+    let ribbon_x = body_x + 16;
+    let ribbon_y = 6_i32;
+    let ribbon_h = 42_i32;
+    let est_w = 48
+        + (display_name.chars().count() as i32) * 14
+        + (badge_text.chars().count() as i32) * 13
+        + 52;
+    let ribbon_w = est_w.clamp(320, body_w - 20);
+
+    // Swallowtail left tail + fold crease shadow
+    let tail_col = [
+        pal.ribbon_tail[0],
+        pal.ribbon_tail[1],
+        pal.ribbon_tail[2],
+        255,
+    ];
+    let tx = (ribbon_x - 14) as f32;
+    let tt = (ribbon_y + 4) as f32;
+    let tb = (ribbon_y + ribbon_h + 4) as f32;
+    let tm = (tt + tb) * 0.5;
+    fill_triangle(
+        &mut img,
+        (tx, tt),
+        (ribbon_x as f32 + 2.0, tt),
+        (tx + 6.0, tm),
+        tail_col,
+    );
+    fill_triangle(
+        &mut img,
+        (ribbon_x as f32 + 2.0, tt),
+        (ribbon_x as f32 + 2.0, tm),
+        (tx + 6.0, tm),
+        tail_col,
+    );
+    fill_triangle(
+        &mut img,
+        (tx + 6.0, tm),
+        (ribbon_x as f32 + 2.0, tm),
+        (ribbon_x as f32 + 2.0, tb),
+        tail_col,
+    );
+    fill_triangle(
+        &mut img,
+        (tx + 6.0, tm),
+        (ribbon_x as f32 + 2.0, tb),
+        (tx, tb),
+        tail_col,
+    );
+    fill_triangle(
+        &mut img,
+        (ribbon_x as f32, (ribbon_y + ribbon_h) as f32),
+        ((ribbon_x + 11) as f32, (ribbon_y + ribbon_h) as f32),
+        ((ribbon_x + 11) as f32, (ribbon_y + ribbon_h + 9) as f32),
+        [8, 10, 14, 210],
+    );
+    // Drop shadow under ribbon
+    fill_rect(
+        &mut img,
+        ribbon_x + 4,
+        ribbon_y + ribbon_h,
+        ribbon_w,
+        5,
+        [0, 0, 0, 95],
+    );
+
+    // Two-tone vertical ribbon fill
+    let half_h = ribbon_h / 2;
+    fill_rect(
+        &mut img,
+        ribbon_x,
+        ribbon_y,
+        ribbon_w,
+        half_h,
+        [pal.ribbon_top[0], pal.ribbon_top[1], pal.ribbon_top[2], 255],
+    );
+    fill_rect(
+        &mut img,
+        ribbon_x,
+        ribbon_y + half_h,
+        ribbon_w,
+        ribbon_h - half_h,
+        [pal.ribbon_bot[0], pal.ribbon_bot[1], pal.ribbon_bot[2], 255],
+    );
+    fill_rect(
+        &mut img,
+        ribbon_x,
+        ribbon_y,
+        ribbon_w,
+        2,
+        [255, 255, 255, 70],
+    );
+
+    // Username + badge icon + badge text on ribbon
+    #[cfg(target_os = "windows")]
+    let name_w = win32_text::draw_text_onto(
+        &mut img,
+        &display_name,
+        "Segoe UI",
+        22,
+        true,
+        [255, 255, 255, 255],
+        ribbon_x + 18,
+        ribbon_y + 7,
+        ribbon_w - 140,
+        ribbon_h - 10,
+        false,
+    );
+    #[cfg(not(target_os = "windows"))]
+    let name_w = (display_name.chars().count() as i32) * 12;
+
+    let badge_x = (ribbon_x + 18 + name_w + 18).min(ribbon_x + ribbon_w - 110);
+    let icon_cy = (ribbon_y + ribbon_h / 2) as f32;
+    match spec.kind {
+        AlertKind::Follow => draw_heart_icon(&mut img, (badge_x + 9) as f32, icon_cy, 9.0),
+        AlertKind::Gift => draw_diamond_icon(&mut img, (badge_x + 9) as f32, icon_cy, 9.5, true),
+        AlertKind::Share => draw_diamond_icon(&mut img, (badge_x + 9) as f32, icon_cy, 9.0, false),
+    }
+    #[cfg(target_os = "windows")]
+    win32_text::draw_text_onto(
+        &mut img,
+        &badge_text,
+        "Segoe UI",
+        20,
+        true,
+        [250, 252, 240, 255],
+        badge_x + 26,
+        ribbon_y + 9,
+        (ribbon_x + ribbon_w - (badge_x + 30)).max(40),
+        ribbon_h - 10,
+        false,
+    );
+
+    img.save(out_path)
+        .map_err(|e| format!("Failed to save Alert Box PNG: {e}"))?;
+    Ok((w, h))
+}
+
 #[cfg(target_os = "windows")]
 mod win32_text {
     use super::TextRenderSpec;
@@ -110,9 +673,14 @@ mod win32_text {
     const CLIP_DEFAULT_PRECIS: u32 = 0;
     const DEFAULT_PITCH: u32 = 0;
     const DT_LEFT: u32 = 0x0000_0000;
+    const DT_CENTER: u32 = 0x0000_0001;
     const DT_TOP: u32 = 0x0000_0000;
+    const DT_VCENTER: u32 = 0x0000_0004;
+    const DT_WORDBREAK: u32 = 0x0000_0010;
+    const DT_SINGLELINE: u32 = 0x0000_0020;
     const DT_CALCRECT: u32 = 0x0000_0400;
     const DT_NOPREFIX: u32 = 0x0000_0800;
+    const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 
     #[repr(C)]
     #[derive(Default)]
@@ -394,6 +962,161 @@ mod win32_text {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_onto(
+        dst: &mut RgbaImage,
+        text: &str,
+        face_name: &str,
+        font_px: i32,
+        bold: bool,
+        color: [u8; 4],
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        center: bool,
+    ) -> i32 {
+        let wide_text: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
+        if wide_text.is_empty() || max_w <= 4 || max_h <= 4 {
+            return 0;
+        }
+        let wide_face: Vec<u16> = std::ffi::OsStr::new(face_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return 0;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc == 0 {
+                ReleaseDC(0, screen_dc);
+                return 0;
+            }
+            let font = CreateFontW(
+                -font_px.clamp(10, 120),
+                0,
+                0,
+                0,
+                if bold { FW_BOLD } else { FW_NORMAL },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                DEFAULT_PITCH,
+                wide_face.as_ptr(),
+            );
+            if font == 0 {
+                DeleteDC(mem_dc);
+                ReleaseDC(0, screen_dc);
+                return 0;
+            }
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: max_w,
+                    bi_height: -max_h,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut u8 = ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if dib == 0 || bits.is_null() {
+                if dib != 0 {
+                    DeleteObject(dib);
+                }
+                DeleteObject(font);
+                DeleteDC(mem_dc);
+                ReleaseDC(0, screen_dc);
+                return 0;
+            }
+            let total_bytes = (max_w as usize) * (max_h as usize) * 4;
+            ptr::write_bytes(bits, 0, total_bytes);
+            let old_bmp = SelectObject(mem_dc, dib);
+            let old_font = SelectObject(mem_dc, font);
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, 0x00FF_FFFF);
+
+            let mut calc_rc = WinRect {
+                left: 0,
+                top: 0,
+                right: max_w,
+                bottom: max_h,
+            };
+            let flags = if center {
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+            } else {
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS
+            };
+            DrawTextW(
+                mem_dc,
+                wide_text.as_ptr(),
+                wide_text.len() as i32,
+                &mut calc_rc,
+                flags | DT_CALCRECT,
+            );
+            let measured_w = (calc_rc.right - calc_rc.left).clamp(0, max_w);
+
+            let mut draw_rc = WinRect {
+                left: 0,
+                top: 0,
+                right: max_w,
+                bottom: max_h,
+            };
+            DrawTextW(
+                mem_dc,
+                wide_text.as_ptr(),
+                wide_text.len() as i32,
+                &mut draw_rc,
+                flags,
+            );
+
+            let slice = std::slice::from_raw_parts(bits, total_bytes);
+            let fr = color[0] as f32;
+            let fg = color[1] as f32;
+            let fb = color[2] as f32;
+            let fa_max = color[3] as f32 / 255.0;
+            for py in 0..max_h {
+                let dy = y + py;
+                if dy < 0 || dy >= dst.height() as i32 {
+                    continue;
+                }
+                for px in 0..max_w {
+                    let dx = x + px;
+                    if dx < 0 || dx >= dst.width() as i32 {
+                        continue;
+                    }
+                    let idx = ((py as usize) * (max_w as usize) + (px as usize)) * 4;
+                    let cov = slice[idx].max(slice[idx + 1]).max(slice[idx + 2]);
+                    if cov > 0 {
+                        let sa = (cov as f32 / 255.0) * fa_max;
+                        blend_pixel(dst.get_pixel_mut(dx as u32, dy as u32), fr, fg, fb, sa);
+                    }
+                }
+            }
+
+            SelectObject(mem_dc, old_font);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+            DeleteObject(font);
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen_dc);
+            measured_w
+        }
+    }
+
     fn blend_pixel(dst: &mut Rgba<u8>, sr: f32, sg: f32, sb: f32, sa: f32) {
         let da = (dst.0[3] as f32) / 255.0;
         let out_a = sa + da * (1.0 - sa);
@@ -454,6 +1177,37 @@ mod tests {
         let decoded_text = image::open(&text_path).expect("open text").to_rgba8();
         let opaque_pixels = decoded_text.pixels().filter(|p| p.0[3] > 200).count();
         assert!(opaque_pixels > 50, "expected crisp rasterized text pixels");
+
+        let alert_path = tmp.join("alert_follow.png");
+        let (aw, ah) = render_alert_box_png(
+            &alert_path,
+            &AlertCardSpec {
+                kind: AlertKind::Follow,
+                username: "ZallGaming",
+                body_text: "New follower! Followed your channel",
+                count: 1,
+                diamonds: 0,
+                light_card: false,
+                avatar: None,
+            },
+        )
+        .expect("render alert follow");
+        assert_eq!((aw, ah), (ALERT_BOX_DEFAULT_W, ALERT_BOX_DEFAULT_H));
+        let decoded_alert = image::open(&alert_path).expect("open alert").to_rgba8();
+        assert_eq!(
+            decoded_alert.get_pixel(0, 0).0[3],
+            0,
+            "outer margin must be transparent"
+        );
+        assert!(
+            decoded_alert.pixels().filter(|p| p.0[3] > 200).count() > 5000,
+            "expected visible tactical alert card"
+        );
+
+        let empty_path = tmp.join("alert_empty.png");
+        render_transparent_alert_png(&empty_path).expect("render empty alert");
+        let decoded_empty = image::open(&empty_path).expect("open empty").to_rgba8();
+        assert!(decoded_empty.pixels().all(|p| p.0[3] == 0));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

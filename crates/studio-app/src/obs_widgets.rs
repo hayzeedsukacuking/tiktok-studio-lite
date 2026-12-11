@@ -35,7 +35,7 @@ pub enum AddSourceChoice {
 /// (Capture at top, Media/Overlay, Audio, Group).
 pub fn sources_add_popup_menu(ui: &mut egui::Ui) -> Option<AddSourceChoice> {
     ui.set_min_width(232.0);
-    let entries: [Option<(ObsIcon, &str, AddSourceChoice)>; 17] = [
+    let entries: [Option<(ObsIcon, &str, AddSourceChoice)>; 18] = [
         Some((
             ObsIcon::Monitor,
             "Display Capture",
@@ -65,6 +65,11 @@ pub fn sources_add_popup_menu(ui: &mut egui::Ui) -> Option<AddSourceChoice> {
             ObsIcon::Browser,
             "Browser",
             AddSourceChoice::Layer(LayerKind::Browser),
+        )),
+        Some((
+            ObsIcon::AlertBox,
+            "Alert Box (Follow / Gift / Share)",
+            AddSourceChoice::Layer(LayerKind::AlertBox),
         )),
         None,
         Some((

@@ -820,6 +820,26 @@ module.exports = function createSceneRpcHandlers(ctx) {
     return { refreshed: true };
   },
 
+  'mediasdk.setImageFile': async (params = {}) => {
+    const clientId = String(params.clientId || params.id || '').trim();
+    const filePath = String(params.path || '').trim();
+    const entry = state.visualLayerMap.get(clientId);
+    if (!entry || !entry.visualId || !state.mediaSdkReady || !filePath) {
+      return { updated: false };
+    }
+    if (!fs.existsSync(filePath)) {
+      return { updated: false, error: 'file not found' };
+    }
+    await callMediaSdk('ls_image.SetFile', {
+      visualId: entry.visualId,
+      path: filePath,
+    });
+    if (entry.layer) {
+      entry.layer.imagePath = filePath;
+    }
+    return { updated: true, visualId: entry.visualId };
+  },
+
   'mediasdk.applySceneTransition': async (params = {}) => {
     state.activeTransitionConfig = { ...params };
     if (!state.mediaSdkReady || !state.activeCanvasId) {

@@ -1098,10 +1098,24 @@ impl StudioLiteApp {
                             && let Some(evict_key) = self.avatar_textures.keys().next().cloned()
                         {
                             self.avatar_textures.remove(&evict_key);
+                            self.avatar_raw_images.remove(&evict_key);
+                        }
+                        let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                        if let Some(rgba) =
+                            image::RgbaImage::from_raw(img.width() as u32, img.height() as u32, raw)
+                        {
+                            self.avatar_raw_images.insert(url.clone(), rgba);
                         }
                         let tex_name = format!("live_avatar_{}", self.avatar_textures.len());
                         let tex = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
-                        self.avatar_textures.insert(url, tex);
+                        self.avatar_textures.insert(url.clone(), tex);
+                        if self
+                            .active_alert
+                            .as_ref()
+                            .is_some_and(|(it, _)| it.avatar_url == url)
+                        {
+                            self.alert_last_rendered_key.clear();
+                        }
                     } else {
                         if self.avatar_failed.len() >= 256 {
                             self.avatar_failed.clear();
@@ -1281,7 +1295,32 @@ impl StudioLiteApp {
                     }
                 } else if evt == "im.events" {
                     let host_uid = self.uid.clone();
+                    let prev_len = self.live_feed.items.len();
                     let added = self.live_feed.ingest_im_events(&data, &host_uid);
+                    if added > 0 {
+                        let start_idx = self
+                            .live_feed
+                            .items
+                            .len()
+                            .saturating_sub(added)
+                            .max(prev_len.min(self.live_feed.items.len()));
+                        let new_alerts: Vec<LiveFeedItem> = self
+                            .live_feed
+                            .items
+                            .iter()
+                            .skip(start_idx)
+                            .filter(|it| {
+                                matches!(
+                                    it.kind,
+                                    LiveFeedKind::Follow | LiveFeedKind::Gift | LiveFeedKind::Share
+                                )
+                            })
+                            .cloned()
+                            .collect();
+                        for it in new_alerts {
+                            self.enqueue_alert_item(it);
+                        }
+                    }
                     if added > 0
                         && let Some(alert_kind) =
                             detect_alert_sound_kind(&data, &self.profile.live_feed_settings)

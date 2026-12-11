@@ -362,6 +362,39 @@ impl StudioLiteApp {
                         let trimmed = self.add_source_browser_url.trim();
                         trimmed.starts_with("http://") || trimmed.starts_with("https://")
                     }
+                    LayerKind::AlertBox => {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("On-screen Alert Box (matches Live Feed card design)")
+                                .color(TEXT_SECONDARY)
+                                .size(11.5),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.add_source_alert_follow, "Follow");
+                            ui.checkbox(&mut self.add_source_alert_gift, "Gift");
+                            ui.checkbox(&mut self.add_source_alert_share, "Share");
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Display duration")
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.add_source_alert_duration)
+                                    .range(2.0..=15.0)
+                                    .speed(0.5)
+                                    .suffix(" s"),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.add_source_alert_light, "Light card style");
+                        self.add_source_alert_follow
+                            || self.add_source_alert_gift
+                            || self.add_source_alert_share
+                    }
                     LayerKind::MobileCast => {
                         ui.add_space(10.0);
                         ui.label(
@@ -577,6 +610,49 @@ impl StudioLiteApp {
                         self.mark_scene_dirty();
                         should_close = true;
                     }
+                }
+                LayerKind::AlertBox => {
+                    let id = next_unique_id("alert");
+                    let w = (ALERT_BOX_DEFAULT_W as f32 * 0.85).round().min(cw);
+                    let h = (ALERT_BOX_DEFAULT_H as f32 * 0.85).round().min(ch);
+                    let layer = ObsLayer {
+                        id: id.clone(),
+                        name: if self.add_source_name.trim().is_empty() {
+                            "Alert Box".into()
+                        } else {
+                            self.add_source_name.trim().into()
+                        },
+                        kind: LayerKind::AlertBox,
+                        width: w,
+                        height: h,
+                        x: ((cw - w) * 0.5).round(),
+                        y: (ch * 0.08).round(),
+                        source_width: ALERT_BOX_DEFAULT_W as f32,
+                        source_height: ALERT_BOX_DEFAULT_H as f32,
+                        show_cursor: false,
+                        force_winrt: false,
+                        alert_show_follow: self.add_source_alert_follow,
+                        alert_show_gift: self.add_source_alert_gift,
+                        alert_show_share: self.add_source_alert_share,
+                        alert_duration_sec: self.add_source_alert_duration.clamp(2.0, 15.0),
+                        alert_light_card: self.add_source_alert_light,
+                        alert_preview_always: false,
+                        ..ObsLayer::default()
+                    };
+                    self.active_scene_mut().layers.push(layer);
+                    self.regenerate_generated_layer_asset(&id);
+                    self.selected_layer_id = Some(id);
+                    // Show a 5s sample alert immediately so the user can position & resize it on canvas
+                    let test_kind = if self.add_source_alert_follow {
+                        LiveFeedKind::Follow
+                    } else if self.add_source_alert_gift {
+                        LiveFeedKind::Gift
+                    } else {
+                        LiveFeedKind::Share
+                    };
+                    self.trigger_test_alert(test_kind);
+                    self.mark_scene_dirty();
+                    should_close = true;
                 }
                 LayerKind::MobileCast => {
                     let proto = self.add_source_mobile_proto;
@@ -819,6 +895,7 @@ impl StudioLiteApp {
         let mut browse_media_for_layer = None;
         let mut browse_slideshow_for_layer = None;
         let mut refresh_browser_for_layer: Option<String> = None;
+        let mut test_alert_kind_props: Option<LiveFeedKind> = None;
 
         let catalog_snapshot = self.catalog.clone();
         let all_scenes_snap: Vec<(String, String)> = self
@@ -1110,6 +1187,69 @@ impl StudioLiteApp {
                             });
                             trigger_full_sync = true;
                         }
+                    }
+                    LayerKind::AlertBox => {
+                        ui.label(
+                            RichText::new("Events to Display")
+                                .color(TEXT_SECONDARY)
+                                .size(11.5),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut layer.alert_show_follow, "Follow")
+                                .changed()
+                            {
+                                trigger_regen_asset = true;
+                            }
+                            if ui.checkbox(&mut layer.alert_show_gift, "Gift").changed() {
+                                trigger_regen_asset = true;
+                            }
+                            if ui.checkbox(&mut layer.alert_show_share, "Share").changed() {
+                                trigger_regen_asset = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Duration");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut layer.alert_duration_sec)
+                                        .range(2.0..=15.0)
+                                        .speed(0.5)
+                                        .suffix(" s"),
+                                )
+                                .changed()
+                            {
+                                trigger_regen_asset = true;
+                            }
+                        });
+                        if ui
+                            .checkbox(&mut layer.alert_light_card, "Light card style")
+                            .changed()
+                        {
+                            trigger_regen_asset = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut layer.alert_preview_always,
+                                "Keep preview card visible (for positioning)",
+                            )
+                            .changed()
+                        {
+                            trigger_regen_asset = true;
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Test Follow").clicked() {
+                                test_alert_kind_props = Some(LiveFeedKind::Follow);
+                            }
+                            if ui.button("Test Gift").clicked() {
+                                test_alert_kind_props = Some(LiveFeedKind::Gift);
+                            }
+                            if ui.button("Test Share").clicked() {
+                                test_alert_kind_props = Some(LiveFeedKind::Share);
+                            }
+                        });
                     }
                     LayerKind::MobileCast => {
                         let mut cur_proto = layer
@@ -1542,7 +1682,12 @@ impl StudioLiteApp {
                 }
             });
         }
+        if let Some(kind) = test_alert_kind_props {
+            self.trigger_test_alert(kind);
+            play_live_alert_sound(kind, &self.project_root, &self.profile.live_feed_settings);
+        }
         if trigger_regen_asset {
+            self.alert_last_rendered_key.remove(&edit_id);
             self.regenerate_generated_layer_asset(&edit_id);
             self.mark_scene_dirty();
         } else if trigger_full_sync {
