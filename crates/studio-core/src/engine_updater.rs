@@ -669,7 +669,8 @@ fn inflate_raw_deflate(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Extracts a single NSIS datablock entry and validates its size against NSIS block metadata:
-/// - `4 + payload_len == comp_span` (exact datablock span match against NSIS manifest)
+/// - `4 + payload_len <= comp_span` (fits within the NSIS manifest span; gaps can exist when
+///   non-`EW_EXTRACTFILE` datablock entries such as uninstaller/plugin blobs sit between files)
 /// - uncompressed entries have `out.len() == payload_len`
 /// - compressed entries inflate cleanly within `MAX_NSIS_INFLATED_FILE_BYTES`.
 pub fn extract_and_verify_nsis_entry(
@@ -685,9 +686,9 @@ pub fn extract_and_verify_nsis_entry(
     let declared_span = 4u64
         .checked_add(payload_len)
         .ok_or_else(|| format!("NSIS entry length overflow for {rel_path}"))?;
-    if declared_span != comp_span {
+    if declared_span > comp_span {
         return Err(format!(
-            "NSIS size check failed for '{rel_path}': block header declares {declared_span} bytes (4 + {payload_len}), manifest span is {comp_span} bytes"
+            "NSIS size check failed for '{rel_path}': block header declares {declared_span} bytes (4 + {payload_len}), exceeding manifest span of {comp_span} bytes"
         ));
     }
     let payload_end = rel_off
@@ -2030,14 +2031,25 @@ mod tests {
         .expect("compressed entry with matching span");
         assert_eq!(out_comp, plain);
 
-        // Span mismatch against NSIS manifest metadata must fail closed
+        // Larger manifest span (e.g. non-file NSIS datablock entries like uninstaller/plugins
+        // sitting between two EW_EXTRACTFILE entries, as seen after vulkan-1.dll) is valid
+        let out_with_gap = extract_and_verify_nsis_entry(
+            &comp_block,
+            0,
+            (comp_block.len() + 1024) as u64,
+            "vulkan-1.dll",
+        )
+        .expect("entry followed by non-file NSIS datablock gap must succeed");
+        assert_eq!(out_with_gap, plain);
+
+        // Header declaring more bytes than the manifest span must fail closed
         let span_err = extract_and_verify_nsis_entry(
             &comp_block,
             0,
-            (comp_block.len() + 16) as u64,
+            (comp_block.len() - 1) as u64,
             "compressed.bin",
         )
-        .expect_err("span mismatch must fail");
+        .expect_err("declared span exceeding manifest span must fail");
         assert!(span_err.contains("NSIS size check failed"), "{span_err}");
 
         // Truncated chunk must fail closed
