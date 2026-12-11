@@ -1219,6 +1219,7 @@ impl StudioLiteApp {
                 ensure_windows_start_menu_shortcut(&shortcut_root);
             });
         }
+        suppress_mobile_cast_auto_uac(&project_root);
         app.check_staged_runtime_version_guard(None);
         Self::spawn_bridge_boot(project_root, tx);
         app

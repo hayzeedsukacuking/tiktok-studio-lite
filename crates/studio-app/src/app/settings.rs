@@ -3068,6 +3068,7 @@ impl StudioLiteApp {
         let mut install_mobile_cast_now = false;
         let mut cancel_mobile_cast_dl = false;
         let mut remove_mobile_cast_now = false;
+        let mut run_usb_driver_once = false;
 
         show_studio_modal(
             ctx,
@@ -3302,6 +3303,18 @@ impl StudioLiteApp {
                                             cancel_mobile_cast_dl = true;
                                         }
                                     } else if self.mobile_cast_installed {
+                                        if ui
+                                            .add_enabled(
+                                                !self.is_live,
+                                                egui::Button::new("Install USB Driver (1x)"),
+                                            )
+                                            .on_hover_text(
+                                                "Run USB driver setup once (asks admin permission once so future launches do not prompt)",
+                                            )
+                                            .clicked()
+                                        {
+                                            run_usb_driver_once = true;
+                                        }
                                         if ui
                                             .add_enabled(!self.is_live, egui::Button::new("Remove"))
                                             .clicked()
@@ -3765,6 +3778,16 @@ impl StudioLiteApp {
         }
         if install_mobile_cast_now {
             self.start_mobile_cast_download(ctx);
+        }
+        if run_usb_driver_once {
+            self.mobile_cast_status = "Opening USB driver setup (1x)...".into();
+            let root = self.project_root.clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                if let Err(err) = run_mobile_cast_usb_driver_once(&root) {
+                    let _ = tx.send(WorkerMsg::Error(err));
+                }
+            });
         }
         if remove_mobile_cast_now {
             match uninstall_mobile_casting(&self.project_root) {

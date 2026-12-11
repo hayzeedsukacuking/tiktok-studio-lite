@@ -60,7 +60,8 @@ use studio_core::bridge_client::{
 use studio_core::engine_updater::{
     EngineDownloadProgress, EngineReleaseInfo, EngineUpdateCheck, check_latest_tiktok_engine,
     ensure_windows_start_menu_shortcut, install_mobile_casting_from_cdn,
-    install_or_update_engine_from_cdn, is_mobile_casting_installed, uninstall_mobile_casting,
+    install_or_update_engine_from_cdn, is_mobile_casting_installed,
+    run_mobile_cast_usb_driver_once, suppress_mobile_cast_auto_uac, uninstall_mobile_casting,
 };
 use studio_core::runtime_guard::check_no_conflicting_tiktok_studio;
 use studio_core::session_import::{copy_original_session_storage, default_original_tiktok_appdata};

@@ -1622,6 +1622,9 @@ pub fn install_mobile_casting_from_cdn(
     // All Mobile Casting files passed NSIS size + MD5 verification; commit atomically via `*.tmp`
     // and verify MD5 of any locked existing DLL before allowing it to stay.
     commit_verified_mobile_cast_files(&runtime_dir, &verified_files, &md5_manifest)?;
+    // Park zadig*.exe as `.disabled` so castmate.dll does not prompt Windows UAC on every launch.
+    // Users can run the USB driver installer once on demand via `run_mobile_cast_usb_driver_once`.
+    suppress_mobile_cast_auto_uac(project_root);
 
     let marker = serde_json::to_string_pretty(&json!({
         "version": release.version,
@@ -1742,6 +1745,128 @@ pub fn commit_verified_mobile_cast_files(
     }
 
     Ok(())
+}
+
+/// Parks `sdk/lib/wired/*zadig*.exe` as `<name>.disabled` so `castmate.dll`'s `start_zadig...`
+/// hook does not trigger a Windows UAC administrator prompt on every app launch.
+/// Once the WinUSB driver is installed on Windows, `libusb-1.0.dll` and `CastMate` work without
+/// relaunching `zadig.exe`.
+pub fn suppress_mobile_cast_auto_uac(project_root: &Path) {
+    let wired_dir = project_root
+        .join(".runtime")
+        .join("resources")
+        .join("app")
+        .join("electron")
+        .join("sdk")
+        .join("lib")
+        .join("wired");
+    let Ok(entries) = std::fs::read_dir(&wired_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name_low.contains("zadig") && name_low.ends_with(".exe") {
+            let mut disabled_os = p.as_os_str().to_os_string();
+            disabled_os.push(".disabled");
+            let disabled = PathBuf::from(disabled_os);
+            if disabled.exists() {
+                let _ = std::fs::remove_file(&disabled);
+            }
+            let _ = std::fs::rename(&p, &disabled);
+        }
+    }
+}
+
+/// Runs the Mobile Casting USB driver installer (`zadig*.exe`) once on demand with a single
+/// Windows UAC prompt, then immediately re-parks it as `.disabled` so future launches stay silent.
+pub fn run_mobile_cast_usb_driver_once(project_root: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let wired_dir = project_root
+            .join(".runtime")
+            .join("resources")
+            .join("app")
+            .join("electron")
+            .join("sdk")
+            .join("lib")
+            .join("wired");
+        let entries = std::fs::read_dir(&wired_dir)
+            .map_err(|_| "Mobile Casting pack is not installed yet.".to_string())?;
+        let mut target_disabled: Option<PathBuf> = None;
+        let mut target_active: Option<PathBuf> = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name_low.contains("zadig") && name_low.ends_with(".exe.disabled") {
+                target_disabled = Some(p);
+                break;
+            }
+            if name_low.contains("zadig") && name_low.ends_with(".exe") {
+                target_active = Some(p);
+            }
+        }
+
+        let (exe_path, park_path) = if let Some(dis) = target_disabled {
+            let s = dis.to_string_lossy();
+            let active = PathBuf::from(s.trim_end_matches(".disabled"));
+            std::fs::rename(&dis, &active)
+                .map_err(|e| format!("Could not prepare USB driver installer: {e}"))?;
+            (active, dis)
+        } else if let Some(act) = target_active {
+            let mut dis_os = act.as_os_str().to_os_string();
+            dis_os.push(".disabled");
+            (act, PathBuf::from(dis_os))
+        } else {
+            return Err("USB driver installer not found in Mobile Casting pack.".into());
+        };
+
+        struct ReParkGuard {
+            active: PathBuf,
+            disabled: PathBuf,
+        }
+        impl Drop for ReParkGuard {
+            fn drop(&mut self) {
+                if self.active.is_file() {
+                    if self.disabled.exists() {
+                        let _ = std::fs::remove_file(&self.disabled);
+                    }
+                    let _ = std::fs::rename(&self.active, &self.disabled);
+                }
+            }
+        }
+        let _guard = ReParkGuard {
+            active: exe_path.clone(),
+            disabled: park_path,
+        };
+
+        let esc = exe_path.to_string_lossy().replace('\'', "''");
+        let ps = format!("Start-Process -FilePath '{esc}' -Verb RunAs -Wait");
+        let mut cmd = Command::new("powershell");
+        crate::hide_console_window(&mut cmd);
+        let status = cmd
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed launching USB driver installer: {e}"))?;
+        if !status.success() {
+            return Err("USB driver installation was cancelled or did not complete.".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = project_root;
+        Err("USB driver installation is only supported on Windows.".into())
+    }
 }
 
 /// Removes the optional Mobile Casting wired USB pack and marker from `.runtime`.
@@ -2201,6 +2326,45 @@ mod tests {
             assert!(!sdk_lib.join("acast.dll.tmp").exists());
             assert!(!sdk_lib.join("castmate.dll.tmp").exists());
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mobile_cast_suppresses_zadig_auto_uac_without_breaking_install_check() {
+        let base =
+            std::env::temp_dir().join(format!("ttl_zadig_suppress_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let rt = base.join(".runtime");
+        let sdk_lib = rt
+            .join("resources")
+            .join("app")
+            .join("electron")
+            .join("sdk")
+            .join("lib");
+        let wired = sdk_lib.join("wired");
+        let plugins = sdk_lib.join("MediaSDK_V2").join("plugins");
+        std::fs::create_dir_all(&wired).unwrap();
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(rt.join(".mobile_cast_installed"), "{}").unwrap();
+        std::fs::write(wired.join("libusb-1.0.dll"), b"dll").unwrap();
+        std::fs::write(wired.join("zadig.exe"), b"exe").unwrap();
+        std::fs::write(sdk_lib.join("acast.dll"), b"dll").unwrap();
+        std::fs::write(plugins.join("bytelink_visual_source.dll"), b"dll").unwrap();
+
+        suppress_mobile_cast_auto_uac(&base);
+        assert!(
+            !wired.join("zadig.exe").exists(),
+            "zadig.exe must be parked to stop per-launch UAC prompts"
+        );
+        assert!(
+            wired.join("zadig.exe.disabled").is_file(),
+            "zadig.exe.disabled must be kept for on-demand 1x driver setup"
+        );
+        assert!(
+            is_mobile_casting_installed(&base),
+            "parking zadig.exe must not break is_mobile_casting_installed"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
