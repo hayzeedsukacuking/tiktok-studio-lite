@@ -21,6 +21,12 @@ Lightweight Rust desktop client with an OBS layout powered by TikTok's official 
 
 ![TikTok LIVE Studio vs Studio Lite Benchmark](./assets/benchmark-comparison.png)
 
+*Measured: official TikTok LIVE Studio 1.41.2 vs Studio Lite 1.0.0 (see image footnote for hardware)*
+
+## Mobile Casting (Optional)
+
+iOS and Android screen casting (wireless AirPlay/Android Wireless and wired USB) is an optional add-on in **Settings → Stream**. Enabling it downloads an additional ~6.5 MB pack from TikTok's official CDN (MD5-verified). For wired USB casting, the **Install USB Driver (1x)** button verifies the bundled driver installer's MD5 and Authenticode signature before installing the USB driver once with Windows administrator permission (UAC), so subsequent launches do not prompt for admin.
+
 ## Installation
 
 1. Download **`TikTok-LIVE-Studio-Lite-Setup.exe`** from **Releases**.

@@ -1622,6 +1622,28 @@ pub fn install_mobile_casting_from_cdn(
     // All Mobile Casting files passed NSIS size + MD5 verification; commit atomically via `*.tmp`
     // and verify MD5 of any locked existing DLL before allowing it to stay.
     commit_verified_mobile_cast_files(&runtime_dir, &verified_files, &md5_manifest)?;
+
+    // Record per-file MD5 hashes and the USB driver's Authenticode signer thumbprint before
+    // parking zadig*.exe as `.disabled`, so on-demand driver launches verify offline without
+    // re-fetching from the network.
+    let mut file_hashes = serde_json::Map::with_capacity(verified_files.len());
+    let mut usb_driver_rel_path: Option<String> = None;
+    for (rel_path, file_bytes) in &verified_files {
+        let norm = normalize_manifest_rel_path(rel_path);
+        let hash = compute_md5_hex(file_bytes);
+        if norm.starts_with("resources/app/electron/sdk/lib/wired/")
+            && norm.contains("zadig")
+            && norm.ends_with(".exe")
+        {
+            usb_driver_rel_path = Some(norm.clone());
+        }
+        file_hashes.insert(norm, Value::String(hash));
+    }
+    let usb_driver_signer = usb_driver_rel_path.as_deref().and_then(|rel| {
+        let exe_path = runtime_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        query_authenticode_signer_thumbprint(&exe_path).ok()
+    });
+
     // Park zadig*.exe as `.disabled` so castmate.dll does not prompt Windows UAC on every launch.
     // Users can run the USB driver installer once on demand via `run_mobile_cast_usb_driver_once`.
     suppress_mobile_cast_auto_uac(project_root);
@@ -1629,7 +1651,10 @@ pub fn install_mobile_casting_from_cdn(
     let marker = serde_json::to_string_pretty(&json!({
         "version": release.version,
         "files": files_done,
-        "protocols": ["ios_wireless", "ios_wired", "android_wireless", "android_wired"]
+        "protocols": ["ios_wireless", "ios_wired", "android_wireless", "android_wired"],
+        "file_hashes": Value::Object(file_hashes),
+        "usb_driver_rel_path": usb_driver_rel_path,
+        "usb_driver_signer": usb_driver_signer
     }))
     .unwrap_or_default();
     std::fs::write(runtime_dir.join(".mobile_cast_installed"), marker)
@@ -1710,18 +1735,14 @@ pub fn commit_verified_mobile_cast_files(
         staged.push((rel_path.as_str(), dst, tmp_path, skip_locked_valid));
     }
 
-    // Phase 2: rename all staged `*.tmp` files into place
+    // Phase 2: atomically rename all staged `*.tmp` files into place.
+    // On Windows, `std::fs::rename` uses `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`,
+    // so replacing an existing destination is atomic and leaves the old `dst` intact if rename fails.
     for (rel_path, dst, tmp_path, skip_locked_valid) in staged {
         if skip_locked_valid {
             continue;
         }
-        // On Windows, `rename` may fail with AlreadyExists if `dst` exists; remove first or fallback
-        let rename_res = if dst.is_file() {
-            std::fs::remove_file(&dst).and_then(|()| std::fs::rename(&tmp_path, &dst))
-        } else {
-            std::fs::rename(&tmp_path, &dst)
-        };
-        if let Err(err) = rename_res {
+        if let Err(err) = std::fs::rename(&tmp_path, &dst) {
             if dst.is_file() {
                 let existing = std::fs::read(&dst).map_err(|e| {
                     format!(
@@ -1781,13 +1802,112 @@ pub fn suppress_mobile_cast_auto_uac(project_root: &Path) {
     }
 }
 
+const USB_DRIVER_INTEGRITY_ERR: &str =
+    "USB driver installer failed integrity check, reinstall Mobile Casting";
+
+fn compute_md5_hex(bytes: &[u8]) -> String {
+    let digest = Md5::digest(bytes);
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Resolves Windows PowerShell via its absolute system path
+/// (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`) instead of relying on `PATH`.
+pub fn windows_powershell_exe() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sys_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+/// Queries the Windows Authenticode signature of `exe_path` via `Get-AuthenticodeSignature`.
+/// Returns the uppercase hex signer certificate thumbprint only when `Status -eq 'Valid'`.
+#[cfg(target_os = "windows")]
+fn query_authenticode_signer_thumbprint(exe_path: &Path) -> Result<String, String> {
+    let esc = exe_path.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        "$sig = Get-AuthenticodeSignature -LiteralPath '{esc}'; \
+         if ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate -and $sig.SignerCertificate.Thumbprint) {{ \
+           Write-Output $sig.SignerCertificate.Thumbprint \
+         }} else {{ exit 2 }}"
+    );
+    let mut cmd = Command::new(windows_powershell_exe());
+    crate::hide_console_window(&mut cmd);
+    let output = cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| USB_DRIVER_INTEGRITY_ERR.to_string())?;
+    if !output.status.success() {
+        return Err(USB_DRIVER_INTEGRITY_ERR.into());
+    }
+    let thumb = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_uppercase();
+    if thumb.len() < 32 || !thumb.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(USB_DRIVER_INTEGRITY_ERR.into());
+    }
+    Ok(thumb)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_authenticode_signer_thumbprint(_exe_path: &Path) -> Result<String, String> {
+    Err(USB_DRIVER_INTEGRITY_ERR.into())
+}
+
+/// Verifies `exe_bytes` offline against the per-file MD5 hash recorded in `.mobile_cast_installed`.
+/// Returns the recorded Authenticode signer thumbprint (if present) on MD5 match, or
+/// `USB_DRIVER_INTEGRITY_ERR` if the marker is missing hashes, missing the entry, or mismatched.
+pub fn verify_usb_driver_against_marker(
+    marker_json: &[u8],
+    rel_path: &str,
+    exe_bytes: &[u8],
+) -> Result<Option<String>, String> {
+    let val: Value =
+        serde_json::from_slice(marker_json).map_err(|_| USB_DRIVER_INTEGRITY_ERR.to_string())?;
+    let hashes = val
+        .get("file_hashes")
+        .and_then(Value::as_object)
+        .ok_or_else(|| USB_DRIVER_INTEGRITY_ERR.to_string())?;
+    let norm = normalize_manifest_rel_path(rel_path);
+    let expected = hashes
+        .get(&norm)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| USB_DRIVER_INTEGRITY_ERR.to_string())?;
+    let actual = compute_md5_hex(exe_bytes);
+    if actual != expected {
+        return Err(USB_DRIVER_INTEGRITY_ERR.into());
+    }
+    let signer = val
+        .get("usb_driver_signer")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    Ok(signer)
+}
+
 /// Runs the Mobile Casting USB driver installer (`zadig*.exe`) once on demand with a single
-/// Windows UAC prompt, then immediately re-parks it as `.disabled` so future launches stay silent.
+/// Windows UAC prompt after verifying both its recorded MD5 hash (from `.mobile_cast_installed`)
+/// and its Windows Authenticode signature (`Status == Valid` + recorded signer thumbprint).
+/// If either check fails, the binary is deleted and never executed.
 pub fn run_mobile_cast_usb_driver_once(project_root: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let wired_dir = project_root
-            .join(".runtime")
+        let runtime_dir = project_root.join(".runtime");
+        let wired_dir = runtime_dir
             .join("resources")
             .join("app")
             .join("electron")
@@ -1813,19 +1933,54 @@ pub fn run_mobile_cast_usb_driver_once(project_root: &Path) -> Result<(), String
             }
         }
 
-        let (exe_path, park_path) = if let Some(dis) = target_disabled {
+        let (current_path, exe_path, park_path, was_disabled) = if let Some(dis) = target_disabled {
             let s = dis.to_string_lossy();
             let active = PathBuf::from(s.trim_end_matches(".disabled"));
-            std::fs::rename(&dis, &active)
-                .map_err(|e| format!("Could not prepare USB driver installer: {e}"))?;
-            (active, dis)
+            (dis.clone(), active, dis, true)
         } else if let Some(act) = target_active {
             let mut dis_os = act.as_os_str().to_os_string();
             dis_os.push(".disabled");
-            (act, PathBuf::from(dis_os))
+            (act.clone(), act, PathBuf::from(dis_os), false)
         } else {
             return Err("USB driver installer not found in Mobile Casting pack.".into());
         };
+
+        let exe_name = exe_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("zadig.exe");
+        let rel_path = format!("resources/app/electron/sdk/lib/wired/{exe_name}");
+
+        let fail_and_delete = |paths: &[&Path]| -> String {
+            for p in paths {
+                if p.exists() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            USB_DRIVER_INTEGRITY_ERR.to_string()
+        };
+
+        // 1. Offline MD5 verification against `.mobile_cast_installed` before renaming or elevating
+        let marker_bytes = match std::fs::read(runtime_dir.join(".mobile_cast_installed")) {
+            Ok(b) => b,
+            Err(_) => return Err(fail_and_delete(&[&current_path, &exe_path, &park_path])),
+        };
+        let exe_bytes = match std::fs::read(&current_path) {
+            Ok(b) => b,
+            Err(_) => return Err(fail_and_delete(&[&current_path, &exe_path, &park_path])),
+        };
+        let expected_signer =
+            match verify_usb_driver_against_marker(&marker_bytes, &rel_path, &exe_bytes) {
+                Ok(s) => s,
+                Err(_) => return Err(fail_and_delete(&[&current_path, &exe_path, &park_path])),
+            };
+
+        // Temporarily restore `.exe` extension so Windows Authenticode SIP & Start-Process work,
+        // with RAII guard re-parking it to `.disabled` when done.
+        if was_disabled {
+            std::fs::rename(&park_path, &exe_path)
+                .map_err(|e| format!("Could not prepare USB driver installer: {e}"))?;
+        }
 
         struct ReParkGuard {
             active: PathBuf,
@@ -1834,21 +1989,31 @@ pub fn run_mobile_cast_usb_driver_once(project_root: &Path) -> Result<(), String
         impl Drop for ReParkGuard {
             fn drop(&mut self) {
                 if self.active.is_file() {
-                    if self.disabled.exists() {
-                        let _ = std::fs::remove_file(&self.disabled);
-                    }
                     let _ = std::fs::rename(&self.active, &self.disabled);
                 }
             }
         }
         let _guard = ReParkGuard {
             active: exe_path.clone(),
-            disabled: park_path,
+            disabled: park_path.clone(),
         };
 
+        // 2. Authenticode signature verification (Valid status + matches signer recorded at install)
+        let Some(recorded_thumb) = expected_signer else {
+            return Err(fail_and_delete(&[&exe_path, &park_path]));
+        };
+        let actual_thumb = match query_authenticode_signer_thumbprint(&exe_path) {
+            Ok(t) => t,
+            Err(_) => return Err(fail_and_delete(&[&exe_path, &park_path])),
+        };
+        if actual_thumb != recorded_thumb {
+            return Err(fail_and_delete(&[&exe_path, &park_path]));
+        }
+
+        // 3. Invoke PowerShell via absolute system path (never bare `powershell`)
         let esc = exe_path.to_string_lossy().replace('\'', "''");
         let ps = format!("Start-Process -FilePath '{esc}' -Verb RunAs -Wait");
-        let mut cmd = Command::new("powershell");
+        let mut cmd = Command::new(windows_powershell_exe());
         crate::hide_console_window(&mut cmd);
         let status = cmd
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
@@ -2364,6 +2529,92 @@ mod tests {
         assert!(
             is_mobile_casting_installed(&base),
             "parking zadig.exe must not break is_mobile_casting_installed"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn usb_driver_integrity_checks_match_mismatch_missing_hash_and_deletes_on_failure() {
+        let zadig_bytes = b"fake-zadig-installer-binary-payload";
+        let zadig_hash = compute_md5_hex(zadig_bytes);
+        let rel = "resources/app/electron/sdk/lib/wired/zadig.exe";
+        let signer_thumb = "AABBCCDD00112233445566778899AABBCCDDEEFF";
+
+        // 1. Matching MD5 in marker -> succeeds and returns recorded signer thumbprint
+        let good_marker = json!({
+            "version": "1.41.2",
+            "file_hashes": {
+                rel: zadig_hash,
+            },
+            "usb_driver_signer": signer_thumb,
+        })
+        .to_string();
+        let signer = verify_usb_driver_against_marker(good_marker.as_bytes(), rel, zadig_bytes)
+            .expect("matching MD5 must pass");
+        assert_eq!(signer.as_deref(), Some(signer_thumb));
+
+        // 2. Mismatched MD5 -> fails with exact required error message
+        let mut tampered = zadig_bytes.to_vec();
+        tampered[0] ^= 0xFF;
+        let mismatch_err = verify_usb_driver_against_marker(good_marker.as_bytes(), rel, &tampered)
+            .expect_err("tampered binary must fail MD5 verification");
+        assert_eq!(mismatch_err, USB_DRIVER_INTEGRITY_ERR);
+
+        // 3. Marker without `file_hashes` -> fails with exact required error message
+        let legacy_marker = json!({
+            "version": "1.41.2",
+            "files": 13,
+        })
+        .to_string();
+        let no_hash_err =
+            verify_usb_driver_against_marker(legacy_marker.as_bytes(), rel, zadig_bytes)
+                .expect_err("marker without file_hashes must fail closed");
+        assert_eq!(no_hash_err, USB_DRIVER_INTEGRITY_ERR);
+
+        // 4. End-to-end `run_mobile_cast_usb_driver_once` on tampered file MUST NOT execute it,
+        // MUST delete the file, and MUST return the exact integrity error
+        let base = std::env::temp_dir().join(format!(
+            "ttl_usb_driver_failclosed_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let rt = base.join(".runtime");
+        let wired = rt
+            .join("resources")
+            .join("app")
+            .join("electron")
+            .join("sdk")
+            .join("lib")
+            .join("wired");
+        std::fs::create_dir_all(&wired).unwrap();
+        let disabled_exe = wired.join("zadig.exe.disabled");
+        std::fs::write(&disabled_exe, &tampered).unwrap();
+        std::fs::write(rt.join(".mobile_cast_installed"), &good_marker).unwrap();
+
+        let err = run_mobile_cast_usb_driver_once(&base)
+            .expect_err("tampered zadig must be rejected and deleted");
+        assert_eq!(err, USB_DRIVER_INTEGRITY_ERR);
+        assert!(
+            !disabled_exe.exists() && !wired.join("zadig.exe").exists(),
+            "failed integrity check must delete the unverified driver binary"
+        );
+
+        // Also test marker without `file_hashes` deletes the binary
+        std::fs::write(&disabled_exe, zadig_bytes).unwrap();
+        std::fs::write(rt.join(".mobile_cast_installed"), &legacy_marker).unwrap();
+        let err2 = run_mobile_cast_usb_driver_once(&base)
+            .expect_err("marker without file_hashes must reject and delete zadig");
+        assert_eq!(err2, USB_DRIVER_INTEGRITY_ERR);
+        assert!(!disabled_exe.exists() && !wired.join("zadig.exe").exists());
+
+        // Absolute PowerShell path check
+        let ps = windows_powershell_exe();
+        assert!(ps.is_absolute());
+        assert!(
+            ps.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"system32\windowspowershell\v1.0\powershell.exe")
         );
 
         let _ = std::fs::remove_dir_all(&base);
