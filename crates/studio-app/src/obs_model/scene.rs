@@ -3,6 +3,37 @@ use eframe::egui::{Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// Sanitizes a Browser Source layer ID for frame filenames (`browser_<safe_id>_*.png`).
+/// Must stay in lockstep with `sanitizeBrowserLayerId` in `bridge/app/protocol_core.js`
+/// (tested with identical vectors on both sides).
+pub fn sanitize_browser_layer_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "browser".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Computes the runtime `_latest.png` preview path for a Browser Source layer inside `userdata_dir`.
+pub fn browser_frame_latest_path(userdata_dir: &Path, layer_id: &str) -> PathBuf {
+    let safe_id = sanitize_browser_layer_id(layer_id);
+    userdata_dir
+        .join("browser_frames")
+        .join(format!("browser_{safe_id}_latest.png"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerKind {
@@ -383,7 +414,9 @@ impl ObsLayer {
             .iter()
             .map(VisualFilterConfig::to_bridge_json)
             .collect();
-        let active_image = if self.kind == LayerKind::ImageSlideshow
+        let active_image = if self.kind == LayerKind::Browser {
+            String::new()
+        } else if self.kind == LayerKind::ImageSlideshow
             && let Some(p) = self
                 .slideshow_paths
                 .get(self.slideshow_index)

@@ -561,22 +561,6 @@ impl StudioLiteApp {
                         let bh = self.add_source_browser_h.clamp(90, 1080) as f32;
                         let bfps = self.add_source_browser_fps.clamp(5, 30);
                         let id = next_unique_id("browser");
-                        let safe_id: String = id
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                    c
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .take(48)
-                            .collect();
-                        let latest_png = self
-                            .project_root
-                            .join(".userdata")
-                            .join("browser_frames")
-                            .join(format!("browser_{safe_id}_latest.png"));
                         let fit_w = bw.min(cw);
                         let fit_h = bh.min(ch);
                         let layer = ObsLayer {
@@ -588,7 +572,9 @@ impl StudioLiteApp {
                             },
                             kind: LayerKind::Browser,
                             source_key: url.clone(),
-                            image_path: latest_png.to_string_lossy().to_string(),
+                            // Never persist an absolute frame path for Browser layers;
+                            // preview resolves `_latest.png` from `layer.id` + `userdata_dir()`.
+                            image_path: String::new(),
                             payload: json!({
                                 "url": url,
                                 "muted": self.add_source_browser_muted,

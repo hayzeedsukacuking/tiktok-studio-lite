@@ -70,6 +70,7 @@ const {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  sanitizeBrowserLayerId,
   normalizeConsoleMessageArgs,
   truncateDebugLogBuffer,
   buildBrowserVisibilityOverrideScript,
@@ -2237,4 +2238,25 @@ test('buildBrowserVisibilityOverrideScript overrides visibilityState, hidden, an
   assert.ok(script.includes("'visible'"));
   assert.ok(script.includes('visibilitychange'));
   assert.ok(script.includes('hasFocus'));
+});
+
+test('sanitizeBrowserLayerId matches exact Rust sanitize_browser_layer_id vectors', () => {
+  // Identical vectors are asserted in `crates/studio-app/src/obs_model/mod.rs`.
+  const cases = [
+    ['browser_1797001119943_1', 'browser_1797001119943_1'],
+    ['my-overlay_01', 'my-overlay_01'],
+    ['layer with spaces', 'layer_with_spaces'],
+    ['héllo 世界 🚀 123', 'h_llo______123'],
+    ['', 'browser'],
+    ['   ', '___'],
+    ['../evil/path?a=1&b=2', '___evil_path_a_1_b_2'],
+    [
+      'abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNOPQRST',
+      'abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJK',
+    ],
+    ['🔥'.repeat(52), '_'.repeat(48)],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(sanitizeBrowserLayerId(input), expected, `mismatch for input ${JSON.stringify(input)}`);
+  }
 });

@@ -3629,6 +3629,15 @@ function validateBrowserSourceUrl(raw) {
   }
 }
 
+// Must stay in lockstep with `sanitize_browser_layer_id` in
+// `crates/studio-app/src/obs_model/scene.rs` (tested with identical vectors on both sides).
+function sanitizeBrowserLayerId(clientId) {
+  const cleaned = String(clientId === undefined || clientId === null ? '' : clientId)
+    .replace(/[^A-Za-z0-9_-]/gu, '_')
+    .slice(0, 48);
+  return cleaned || 'browser';
+}
+
 const CONSOLE_MESSAGE_LEVELS = Object.freeze({
   0: 'verbose',
   1: 'info',
@@ -3842,6 +3851,7 @@ module.exports = {
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  sanitizeBrowserLayerId,
   normalizeConsoleMessageArgs,
   BROWSER_DEBUG_LOG_MAX_BYTES,
   BROWSER_DEBUG_LOG_KEEP_BYTES,

@@ -20,6 +20,7 @@ const {
   dispatchRpcLine,
   createAuthenticatedPipeServers,
   validateBrowserSourceUrl,
+  sanitizeBrowserLayerId,
   normalizeConsoleMessageArgs,
   BROWSER_DEBUG_LOG_MAX_BYTES,
   BROWSER_DEBUG_LOG_KEEP_BYTES,
@@ -2721,10 +2722,6 @@ const TRANSPARENT_1X1_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=',
   'base64'
 );
-
-function sanitizeBrowserLayerId(clientId) {
-  return String(clientId || 'browser').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'browser';
-}
 
 function destroyBrowserSource(clientId) {
   const rec = state.browserWindows.get(clientId);

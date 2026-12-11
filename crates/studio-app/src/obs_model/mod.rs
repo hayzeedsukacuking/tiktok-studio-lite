@@ -1223,4 +1223,58 @@ mod tests {
         assert!((sw_to.uv.min.x - 0.0).abs() < 1e-4);
         assert!((sw_to.uv.max.x - 0.5).abs() < 1e-4);
     }
+
+    #[test]
+    fn sanitize_browser_layer_id_matches_js_vectors_and_builds_latest_path() {
+        // Identical vectors are asserted in `bridge/test/bridge_protocol.test.js`
+        // against `sanitizeBrowserLayerId` in `bridge/app/protocol_core.js`.
+        let astral_long = "🔥".repeat(52);
+        let underscores_48 = "_".repeat(48);
+        let cases: Vec<(&str, &str)> = vec![
+            ("browser_1797001119943_1", "browser_1797001119943_1"),
+            ("my-overlay_01", "my-overlay_01"),
+            ("layer with spaces", "layer_with_spaces"),
+            ("héllo 世界 🚀 123", "h_llo______123"),
+            ("", "browser"),
+            ("   ", "___"),
+            ("../evil/path?a=1&b=2", "___evil_path_a_1_b_2"),
+            (
+                "abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNOPQRST",
+                "abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJK",
+            ),
+            (astral_long.as_str(), underscores_48.as_str()),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                sanitize_browser_layer_id(input),
+                expected,
+                "mismatch for input {input:?}"
+            );
+        }
+
+        let ud = std::path::Path::new("custom_userdata");
+        let p = browser_frame_latest_path(ud, "layer with spaces");
+        assert_eq!(
+            p,
+            ud.join("browser_frames")
+                .join("browser_layer_with_spaces_latest.png")
+        );
+
+        let browser = ObsLayer {
+            id: "browser_1".into(),
+            kind: LayerKind::Browser,
+            image_path: "C:\\stale\\abs.png".into(),
+            ..ObsLayer::default()
+        };
+        assert_eq!(browser.to_bridge_json()["imagePath"], "");
+
+        let img = ObsLayer {
+            id: "img_1".into(),
+            kind: LayerKind::Image,
+            image_path: "C:\\art\\logo.png".into(),
+            ..ObsLayer::default()
+        };
+        assert_eq!(img.to_bridge_json()["imagePath"], "C:\\art\\logo.png");
+    }
 }

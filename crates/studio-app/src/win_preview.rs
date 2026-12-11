@@ -1,5 +1,6 @@
 use crate::obs_model::{
-    HardwareCatalog, LayerKind, ObsLayer, SourceCandidate, is_self_studio_window,
+    HardwareCatalog, LayerKind, ObsLayer, SourceCandidate, browser_frame_latest_path,
+    is_self_studio_window,
 };
 use eframe::egui::{Color32, ColorImage};
 use image::RgbaImage;
@@ -1855,6 +1856,7 @@ pub fn compose_local_obs_preview(
     image_cache: &mut PreviewImageCache,
     target_phys_size: Option<(u32, u32)>,
     fast_scale: bool,
+    userdata_dir: Option<&Path>,
 ) -> Option<LocalPreviewResult> {
     let (out_w, out_h) = compute_preview_dimensions(canvas_w, canvas_h, target_phys_size)?;
     let scale_x = (out_w as f32) / (canvas_w as f32);
@@ -1996,19 +1998,35 @@ pub fn compose_local_obs_preview(
             | LayerKind::ImageSlideshow
             | LayerKind::Browser
             | LayerKind::AlertBox => {
-                if let Some(resized) = image_cache.get_or_resize_filtered(
-                    &layer.image_path,
-                    dst_w as u32,
-                    dst_h as u32,
-                    (layer.source_width, layer.source_height),
-                    (
-                        layer.crop_left,
-                        layer.crop_top,
-                        layer.crop_right,
-                        layer.crop_bottom,
-                    ),
-                    fast_scale,
-                ) {
+                let runtime_browser_path = if layer.kind == LayerKind::Browser {
+                    userdata_dir.map(|dir| {
+                        browser_frame_latest_path(dir, &layer.id)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                } else {
+                    None
+                };
+                let effective_path = if layer.kind == LayerKind::Browser {
+                    runtime_browser_path.as_deref().unwrap_or("")
+                } else {
+                    layer.image_path.as_str()
+                };
+                if !effective_path.is_empty()
+                    && let Some(resized) = image_cache.get_or_resize_filtered(
+                        effective_path,
+                        dst_w as u32,
+                        dst_h as u32,
+                        (layer.source_width, layer.source_height),
+                        (
+                            layer.crop_left,
+                            layer.crop_top,
+                            layer.crop_right,
+                            layer.crop_bottom,
+                        ),
+                        fast_scale,
+                    )
+                {
                     blit_rgba_onto_canvas(
                         &mut pixels,
                         out_w,
@@ -2267,7 +2285,7 @@ mod tests {
         );
 
         let mut cache = PreviewImageCache::default();
-        let res = compose_local_obs_preview(1920, 1080, &[], &mut cache, None, false)
+        let res = compose_local_obs_preview(1920, 1080, &[], &mut cache, None, false, None)
             .expect("1080p buffer");
         assert_eq!(res.image.size, [1920, 1080]);
         assert!(!res.needs_mediasdk_fallback);
@@ -2319,7 +2337,7 @@ mod tests {
             ..ObsLayer::default()
         };
 
-        let res = compose_local_obs_preview(1920, 1080, &[layer], &mut cache, None, false)
+        let res = compose_local_obs_preview(1920, 1080, &[layer], &mut cache, None, false, None)
             .expect("composited frame");
         assert_eq!(res.image.size, [1920, 1080]);
         assert!(!res.needs_mediasdk_fallback);
@@ -2399,10 +2417,59 @@ mod tests {
             &mut cache,
             Some((960, 540)),
             true,
+            None,
         )
         .expect("fallback preview result");
         assert_eq!(res.image.size, [960, 540]);
         assert!(res.needs_mediasdk_fallback);
+    }
+
+    #[test]
+    fn browser_layer_preview_ignores_legacy_image_path_and_resolves_from_userdata_dir() {
+        let mut cache = PreviewImageCache::default();
+        let fake_userdata = Path::new("mem_userdata_root");
+        let expected_path = browser_frame_latest_path(fake_userdata, "browser_42");
+        let expected_key = expected_path.to_string_lossy().into_owned();
+        cache.put_original(
+            expected_key,
+            RgbaImage::from_pixel(160, 90, Rgba([30, 180, 240, 255])),
+        );
+        cache.put_original(
+            "C:\\legacy\\stale\\browser_42_latest.png".into(),
+            RgbaImage::from_pixel(160, 90, Rgba([255, 0, 0, 255])),
+        );
+
+        let browser_layer = ObsLayer {
+            id: "browser_42".into(),
+            name: "Legacy Browser".into(),
+            kind: LayerKind::Browser,
+            source_key: "https://sociabuzz.com/test".into(),
+            image_path: "C:\\legacy\\stale\\browser_42_latest.png".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 180.0,
+            source_width: 160.0,
+            source_height: 90.0,
+            show_cursor: false,
+            force_winrt: false,
+            ..ObsLayer::default()
+        };
+
+        let res = compose_local_obs_preview(
+            640,
+            360,
+            &[browser_layer],
+            &mut cache,
+            None,
+            true,
+            Some(fake_userdata),
+        )
+        .expect("browser preview frame");
+        assert_eq!(
+            res.image.pixels[50 * 640 + 50],
+            Color32::from_rgb(30, 180, 240)
+        );
     }
 
     #[cfg(target_os = "windows")]

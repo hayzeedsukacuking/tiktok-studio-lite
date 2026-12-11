@@ -269,6 +269,15 @@ pub(super) fn load_saved_profile(project_root: &Path) -> (ObsProfile, bool) {
         if prof.active_scene_idx >= prof.scenes.len() {
             prof.active_scene_idx = 0;
         }
+        // Legacy profiles may contain an absolute `image_path` on Browser layers.
+        // Clear it on load so Browser Source preview paths are always derived at runtime.
+        for scene in &mut prof.scenes {
+            for layer in &mut scene.layers {
+                if layer.kind == LayerKind::Browser {
+                    layer.image_path.clear();
+                }
+            }
+        }
         return (prof, true);
     }
     (ObsProfile::default(), false)
@@ -511,6 +520,7 @@ pub(super) struct PreviewJob {
     pub(super) canvas_w: i32,
     pub(super) canvas_h: i32,
     pub(super) target_phys_size: Option<(u32, u32)>,
+    pub(super) userdata_dir: PathBuf,
     pub(super) studio_mode: bool,
     pub(super) layers: Vec<ObsLayer>,
     pub(super) prog_layers: Option<Vec<ObsLayer>>,
@@ -568,6 +578,7 @@ pub(super) fn spawn_preview_worker(
                         &mut guard,
                         job.target_phys_size,
                         job.fast_scale || job.is_dragging,
+                        Some(job.userdata_dir.as_path()),
                     )
                 } else {
                     None
@@ -642,6 +653,7 @@ pub(super) fn spawn_preview_worker(
                             &mut guard,
                             job.target_phys_size,
                             job.fast_scale,
+                            Some(job.userdata_dir.as_path()),
                         )
                     {
                         prog_img = Some(res.image);
@@ -1785,8 +1797,12 @@ impl StudioLiteApp {
         self.trigger_scene_sync();
     }
 
+    pub(super) fn userdata_dir(&self) -> PathBuf {
+        userdata_dir(&self.project_root)
+    }
+
     pub(super) fn generated_assets_dir(&self) -> PathBuf {
-        userdata_dir(&self.project_root).join("generated")
+        self.userdata_dir().join("generated")
     }
 
     pub(super) fn program_scene_idx_safe(&self) -> usize {
@@ -2806,6 +2822,7 @@ impl StudioLiteApp {
                 canvas_w: cw,
                 canvas_h: ch,
                 target_phys_size,
+                userdata_dir: self.userdata_dir(),
                 studio_mode,
                 layers,
                 prog_layers,
