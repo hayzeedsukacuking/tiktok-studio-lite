@@ -1,3 +1,11 @@
+[graph]
+# TikTok LIVE Studio Lite targets Windows x64 exclusively; restrict graph auditing to real
+# Windows dependencies so unreachable Linux-only crates (e.g. accesskit_unix / zbus_xml)
+# do not produce false positives.
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+]
+
 [advisories]
 version = 2
 ignore = []
