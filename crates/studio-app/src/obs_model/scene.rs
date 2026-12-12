@@ -560,6 +560,33 @@ impl Default for ObsLayer {
     }
 }
 
+/// Relative aspect-ratio tolerance within which `Fill` and new-Game auto-fill cover the full
+/// canvas with zero edge cropping instead of slicing off left/right HUD corners.
+/// Maximized 16:9 Windows games lose ~71px to the titlebar + taskbar (`1920x1009` on `1920x1080`
+/// is a 7.04% aspect delta), while genuine aspect mismatches like 16:10 (`10%`), 4:3 (`25%`),
+/// 21:9 (`33%`), and portrait (`216%`) stay above this threshold and use aspect-preserving crop.
+pub const FILL_UNCROPPED_ASPECT_TOLERANCE: f32 = 0.085;
+
+fn is_symmetric_full_canvas_fill_crop(layer: &ObsLayer, canvas_w: f32, canvas_h: f32) -> bool {
+    let cw = canvas_w.max(16.0);
+    let ch = canvas_h.max(16.0);
+    let has_h_crop = layer.crop_left > 0.5 && layer.crop_right > 0.5;
+    let has_v_crop = layer.crop_top > 0.5 && layer.crop_bottom > 0.5;
+    let symmetric_only_one_axis = (has_h_crop
+        && layer.crop_top <= 0.5
+        && layer.crop_bottom <= 0.5
+        && (layer.crop_left - layer.crop_right).abs() <= 2.0)
+        || (has_v_crop
+            && layer.crop_left <= 0.5
+            && layer.crop_right <= 0.5
+            && (layer.crop_top - layer.crop_bottom).abs() <= 2.0);
+    symmetric_only_one_axis
+        && layer.x.abs() <= 2.5
+        && layer.y.abs() <= 2.5
+        && (layer.width - cw).abs() <= 2.5
+        && (layer.height - ch).abs() <= 2.5
+}
+
 impl ObsLayer {
     pub fn to_bridge_json(&self) -> Value {
         let filters: Vec<Value> = self
@@ -615,6 +642,12 @@ impl ObsLayer {
     }
 
     pub fn fit_to_canvas(&mut self, canvas_w: f32, canvas_h: f32) {
+        if is_symmetric_full_canvas_fill_crop(self, canvas_w, canvas_h) {
+            self.crop_left = 0.0;
+            self.crop_top = 0.0;
+            self.crop_right = 0.0;
+            self.crop_bottom = 0.0;
+        }
         let eff_w = (self.source_width - self.crop_left - self.crop_right).max(16.0);
         let eff_h = (self.source_height - self.crop_top - self.crop_bottom).max(16.0);
         let scale = (canvas_w / eff_w).min(canvas_h / eff_h);
@@ -641,7 +674,8 @@ impl ObsLayer {
         self.crop_top = 0.0;
         self.crop_bottom = 0.0;
 
-        if (src_aspect - canvas_aspect).abs() > 1e-4 {
+        let rel_aspect_diff = (src_aspect - canvas_aspect).abs() / canvas_aspect;
+        if rel_aspect_diff > FILL_UNCROPPED_ASPECT_TOLERANCE + 1e-6 {
             if src_aspect > canvas_aspect {
                 let vis_w = (src_h * canvas_aspect).clamp(16.0, src_w);
                 let crop_each = ((src_w - vis_w) * 0.5).max(0.0);
@@ -654,6 +688,32 @@ impl ObsLayer {
                 self.crop_bottom = crop_each;
             }
         }
+    }
+
+    /// Clears stale symmetric `Fill` crops saved by older builds on maximized 16:9 games/windows
+    /// (e.g. `1920x1009` on `1920x1080` with `crop_left/right ~= 63px`) so all HUD corners show.
+    pub fn heal_stale_maximized_fill_crop(&mut self, canvas_w: f32, canvas_h: f32) -> bool {
+        if !matches!(self.kind, LayerKind::Game | LayerKind::Window) {
+            return false;
+        }
+        if !is_symmetric_full_canvas_fill_crop(self, canvas_w, canvas_h) {
+            return false;
+        }
+        let src_w = self.source_width.max(16.0);
+        let src_h = self.source_height.max(16.0);
+        let cw = canvas_w.max(16.0);
+        let ch = canvas_h.max(16.0);
+        let src_aspect = src_w / src_h;
+        let canvas_aspect = cw / ch;
+        let rel_aspect_diff = (src_aspect - canvas_aspect).abs() / canvas_aspect;
+        if rel_aspect_diff <= FILL_UNCROPPED_ASPECT_TOLERANCE + 1e-6 {
+            self.crop_left = 0.0;
+            self.crop_top = 0.0;
+            self.crop_right = 0.0;
+            self.crop_bottom = 0.0;
+            return true;
+        }
+        false
     }
 
     pub fn apply_default_framing(&mut self, canvas_w: f32, canvas_h: f32) {
@@ -671,6 +731,10 @@ impl ObsLayer {
     }
 
     pub fn stretch_to_canvas(&mut self, canvas_w: f32, canvas_h: f32) {
+        self.crop_left = 0.0;
+        self.crop_top = 0.0;
+        self.crop_right = 0.0;
+        self.crop_bottom = 0.0;
         self.x = 0.0;
         self.y = 0.0;
         self.width = canvas_w;
@@ -1336,7 +1400,7 @@ pub fn should_fill_new_game_layer(
     }
     let src_aspect = source_w / source_h;
     let canvas_aspect = canvas_w / canvas_h;
-    ((src_aspect - canvas_aspect).abs() / canvas_aspect) <= 0.05 + 1e-6
+    ((src_aspect - canvas_aspect).abs() / canvas_aspect) <= FILL_UNCROPPED_ASPECT_TOLERANCE + 1e-6
 }
 
 pub fn parse_synced_layers(raw: &Value) -> Vec<SyncedLayerInfo> {
@@ -1440,13 +1504,22 @@ pub fn apply_runtime_layer_resize(
         || layer.crop_top > 0.5
         || layer.crop_right > 0.5
         || layer.crop_bottom > 0.5;
-    let was_fill = has_crop
+    let old_src_aspect = layer.source_width.max(16.0) / layer.source_height.max(16.0);
+    let canvas_aspect = cw / ch;
+    let was_cropped_fill = has_crop
         && layer.x.abs() <= 2.5
         && layer.y.abs() <= 2.5
         && (layer.width - cw).abs() <= 2.5
         && (layer.height - ch).abs() <= 2.5
         && (layer.crop_left - layer.crop_right).abs() <= 2.0
         && (layer.crop_top - layer.crop_bottom).abs() <= 2.0;
+    let was_uncropped_fill = !has_crop
+        && layer.x.abs() <= 0.5
+        && layer.y.abs() <= 0.5
+        && (layer.width - cw).abs() <= 0.5
+        && (layer.height - ch).abs() <= 0.5
+        && ((old_src_aspect - canvas_aspect).abs() / canvas_aspect) > 0.005;
+    let was_fill = was_cropped_fill || was_uncropped_fill;
     let was_fit = !has_crop
         && (((cw - layer.width) * 0.5 - layer.x).abs() <= 3.0)
         && (((ch - layer.height) * 0.5 - layer.y).abs() <= 3.0)

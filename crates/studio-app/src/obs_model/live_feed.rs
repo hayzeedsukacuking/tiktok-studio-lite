@@ -331,7 +331,7 @@ impl LiveFeedState {
                         .filter_map(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && *s != avatar_url.as_str())
-                        .take(3)
+                        .take(5)
                         .map(str::to_string)
                         .collect()
                 })

@@ -62,6 +62,7 @@ const {
   createWebcastImCodec,
   collectOrderedImageUrls,
   selectPreferredImageUrl,
+  detectAvatarImageMime,
   isSupportedRawAvatarBuffer,
   buildImFetchUrl,
   buildImWebSocketUrl,
@@ -89,6 +90,7 @@ const {
   orderVisualIdsTopToBottom,
 } = require('../app/protocol_core.js');
 const { ensureProtoJsonPathOrSkip } = require('../test_support/helpers.js');
+const createFeedRpcHandlers = require('../app/rpc/feed.js');
 
 test('parseGameTagsResponse and buildCreateRoomTopicParams match 1.41.2 hashtag list and room/create topic rules', () => {
   const parsed = parseGameTagsResponse({
@@ -339,4 +341,139 @@ test('selectPreferredImageUrl prefers JPEG/PNG over WebP/HEIC and preserves sign
     true
   );
   assert.equal(isSupportedRawAvatarBuffer(Buffer.from('<html>403 Forbidden</html>', 'utf8')), false);
+
+  // detectAvatarImageMime distinguishes PNG, JPEG, WebP, GIF, BMP, AVIF, and HEIC headers
+  assert.equal(
+    detectAvatarImageMime(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])),
+    'image/png'
+  );
+  assert.equal(
+    detectAvatarImageMime(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1])),
+    'image/jpeg'
+  );
+  assert.equal(
+    detectAvatarImageMime(Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8X', 'latin1')),
+    'image/webp'
+  );
+  assert.equal(
+    detectAvatarImageMime(Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00', 'latin1')),
+    'image/gif'
+  );
+  assert.equal(
+    detectAvatarImageMime(Buffer.from('BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00', 'latin1')),
+    'image/bmp'
+  );
+  assert.equal(
+    detectAvatarImageMime(Buffer.from('\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1', 'latin1')),
+    'image/avif'
+  );
+  assert.equal(
+    detectAvatarImageMime(Buffer.from('\x00\x00\x00\x1cftypheic\x00\x00\x00\x00mif1heic', 'latin1')),
+    'image/heic'
+  );
+  assert.equal(detectAvatarImageMime(Buffer.from('<html>403 Forbidden</html>', 'utf8')), '');
+
+  // http:// URLs upgrade to https://, urlListList is accepted, AVIF ranks above HEIC, cap is 6
+  const mixed = collectOrderedImageUrls(
+    {
+      urlListList: [
+        'http://p16-sign-sg.tiktokcdn.com/avt/a.heic?sig=1',
+        'http://p16-sign-sg.tiktokcdn.com/avt/b.avif?sig=2',
+        'https://p16-sign-sg.tiktokcdn.com/avt/c.webp?sig=3',
+        'https://p16-sign-sg.tiktokcdn.com/avt/d.jpeg?sig=4',
+        'https://p16-sign-sg.tiktokcdn.com/avt/e.png?sig=5',
+        'https://p16-sign-sg.tiktokcdn.com/avt/f.gif?sig=6',
+        'https://p16-sign-sg.tiktokcdn.com/avt/g.heic?sig=7',
+      ],
+    }
+  );
+  assert.equal(mixed.length, 6);
+  assert.equal(mixed[0], 'https://p16-sign-sg.tiktokcdn.com/avt/d.jpeg?sig=4');
+  assert.equal(mixed[1], 'https://p16-sign-sg.tiktokcdn.com/avt/e.png?sig=5');
+  assert.equal(mixed[2], 'https://p16-sign-sg.tiktokcdn.com/avt/c.webp?sig=3');
+  assert.equal(mixed[3], 'https://p16-sign-sg.tiktokcdn.com/avt/f.gif?sig=6');
+  assert.equal(mixed[4], 'https://p16-sign-sg.tiktokcdn.com/avt/b.avif?sig=2');
+  assert.equal(mixed[5], 'https://p16-sign-sg.tiktokcdn.com/avt/a.heic?sig=1');
+});
+
+test('im.fetchAvatar decodes AVIF/WebP via offscreen Chromium canvas fallback and redacts failure warnings', async () => {
+  const avifBuf = Buffer.from('\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1', 'latin1');
+  const expectedPngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  let winCreates = 0;
+  let execCalls = 0;
+
+  class MockBrowserWindow {
+    constructor() {
+      winCreates += 1;
+      this.destroyed = false;
+      this.loadedUrl = '';
+      this.webContents = {
+        setWindowOpenHandler() {},
+        on() {},
+        executeJavaScript: async (script) => {
+          execCalls += 1;
+          assert.ok(script.includes('image/avif'));
+          return expectedPngB64;
+        },
+      };
+    }
+    isDestroyed() {
+      return this.destroyed;
+    }
+    on() {}
+    async loadURL(url) {
+      this.loadedUrl = url;
+    }
+    destroy() {
+      this.destroyed = true;
+    }
+  }
+
+  const warnings = [];
+  const state = {};
+  const handlers = createFeedRpcHandlers({
+    BrowserWindow: MockBrowserWindow,
+    buildRoomChatPayload,
+    detectAvatarImageMime,
+    fetchRawHttpsBinary: async (url) => {
+      if (url.includes('fail.avif')) {
+        return { status: 403, bodyBuffer: Buffer.from('Forbidden') };
+      }
+      return { status: 200, bodyBuffer: avifBuf };
+    },
+    fetchRawCdnBinary: async () => ({ status: 403, bodyBuffer: Buffer.from('Forbidden') }),
+    isSupportedRawAvatarBuffer,
+    liveIm: { start: async () => ({ ok: true }), stop() {} },
+    nativeImage: { createFromBuffer: () => ({ isEmpty: () => true }) },
+    redactUrl,
+    sendEvent: (evt, data) => warnings.push({ evt, data }),
+    state,
+    ttFetchJson: async () => ({ status_code: 0 }),
+  });
+
+  const okRes = await handlers['im.fetchAvatar']({
+    url: 'http://p16-sign-sg.tiktokcdn.com/avt/viewer.avif?x-signature=secret123',
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.pngBase64, expectedPngB64);
+  assert.equal(winCreates, 1);
+  assert.equal(execCalls, 1);
+
+  // Second request for the same URL hits in-memory avatarCache without re-invoking Chromium
+  const cachedRes = await handlers['im.fetchAvatar']({
+    url: 'https://p16-sign-sg.tiktokcdn.com/avt/viewer.avif?x-signature=secret123',
+  });
+  assert.equal(cachedRes.ok, true);
+  assert.equal(cachedRes.pngBase64, expectedPngB64);
+  assert.equal(execCalls, 1);
+
+  // Failed request emits redacted bridge.warn without leaking query string tokens
+  const failRes = await handlers['im.fetchAvatar']({
+    url: 'https://p16-sign-sg.tiktokcdn.com/avt/fail.avif?x-signature=topsecret',
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].evt, 'bridge.warn');
+  assert.equal(warnings[0].data.url, 'https://p16-sign-sg.tiktokcdn.com/avt/fail.avif');
+  assert.ok(!warnings[0].data.url.includes('topsecret'));
 });

@@ -1141,7 +1141,8 @@ impl StudioLiteApp {
                         {
                             self.avatar_raw_images.insert(url.clone(), rgba);
                         }
-                        let tex_name = format!("live_avatar_{}", self.avatar_textures.len());
+                        self.avatar_tex_seq = self.avatar_tex_seq.wrapping_add(1);
+                        let tex_name = format!("live_avatar_{}", self.avatar_tex_seq);
                         let tex = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
                         self.avatar_textures.insert(url.clone(), tex);
                         if self

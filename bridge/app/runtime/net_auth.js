@@ -15,6 +15,7 @@ module.exports = function createNetAuthRuntime(ctx) {
     http,
     https,
     path,
+    sanitizeBrowserUserAgent,
     selectPreferredImageUrl,
     sendEvent,
     session,
@@ -571,13 +572,14 @@ async function ttFetchBinary(rawUrl, options = {}) {
 
 // Fetch signed CDN image URLs verbatim via pure Node HTTPS (completely bypassing TTNet /
 // Chromium hooks so CDN x-signature HMAC query parameters are never mutated or intercepted).
-function fetchRawHttpsBinary(rawUrl, timeoutMs = 6500, redirectsLeft = 4) {
+function fetchRawHttpsBinary(rawUrl, timeoutMs = 4500, redirectsLeft = 4) {
+  const rawUa = (session && session.defaultSession && session.defaultSession.getUserAgent()) || '';
   const defaultUa =
-    (session && session.defaultSession && session.defaultSession.getUserAgent()) ||
+    (typeof sanitizeBrowserUserAgent === 'function' ? sanitizeBrowserUserAgent(rawUa) : rawUa) ||
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
   const headers = {
     'User-Agent': defaultUa,
-    Accept: 'image/jpeg,image/png,image/webp,*/*',
+    Accept: 'image/png,image/jpeg,image/webp,*/*;q=0.8',
     Referer: 'https://www.tiktok.com/',
   };
 
@@ -662,24 +664,30 @@ function fetchRawHttpsBinary(rawUrl, timeoutMs = 6500, redirectsLeft = 4) {
   });
 }
 
-// Electron net fallback for environments behind an OS proxy where direct node:https fails.
-function fetchRawCdnBinary(rawUrl, timeoutMs = 6500) {
+// Electron net fallback for environments behind an OS proxy or cookie-gated TikTok CDN edges.
+function fetchRawCdnBinary(rawUrl, timeoutMs = 4500) {
+  const rawUa = (session && session.defaultSession && session.defaultSession.getUserAgent()) || '';
   const defaultUa =
-    (session && session.defaultSession && session.defaultSession.getUserAgent()) ||
+    (typeof sanitizeBrowserUserAgent === 'function' ? sanitizeBrowserUserAgent(rawUa) : rawUa) ||
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
   const headers = {
     'User-Agent': defaultUa,
-    Accept: 'image/jpeg,image/png,image/webp,*/*',
+    Accept: 'image/png,image/jpeg,image/webp,*/*;q=0.8',
     Referer: 'https://www.tiktok.com/',
   };
 
   if (electron.net && typeof electron.net.request === 'function') {
     return new Promise((resolve, reject) => {
-      const req = electron.net.request({
+      const reqOpts = {
         url: rawUrl,
         method: 'GET',
         redirect: 'follow',
-      });
+      };
+      if (session && session.defaultSession) {
+        reqOpts.session = session.defaultSession;
+        reqOpts.credentials = 'include';
+      }
+      const req = electron.net.request(reqOpts);
       for (const [k, v] of Object.entries(headers)) {
         if (v) req.setHeader(k, String(v));
       }

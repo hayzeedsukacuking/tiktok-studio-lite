@@ -312,25 +312,38 @@ pub(in crate::app) fn spawn_avatar_worker(
     egui_ctx: egui::Context,
 ) -> mpsc::SyncSender<(Arc<BridgeClient>, String, Vec<String>)> {
     let (req_tx, req_rx) = mpsc::sync_channel::<(Arc<BridgeClient>, String, Vec<String>)>(96);
-    let _ = thread::Builder::new()
-        .name("ttl-avatar-worker".into())
-        .spawn(move || {
-            set_current_thread_below_normal();
-            while let Ok((client, url, fallback_urls)) = req_rx.recv() {
-                let image = client
-                    .call(
-                        "im.fetchAvatar",
-                        json!({ "url": url, "fallbackUrls": fallback_urls }),
-                        Duration::from_millis(9000),
-                    )
-                    .ok()
-                    .filter(|res| res["ok"].as_bool().unwrap_or(false))
-                    .and_then(|res| res["pngBase64"].as_str().map(str::to_string))
-                    .and_then(|b64| decode_base64_bytes(&b64))
-                    .and_then(|bytes| decode_avatar_bytes_to_color_image(&bytes));
-                let _ = tx.send(WorkerMsg::AvatarLoaded { url, image });
-                egui_ctx.request_repaint();
-            }
-        });
+    let shared_rx = Arc::new(std::sync::Mutex::new(req_rx));
+    for idx in 0..3 {
+        let worker_rx = Arc::clone(&shared_rx);
+        let worker_tx = tx.clone();
+        let worker_ctx = egui_ctx.clone();
+        let _ = thread::Builder::new()
+            .name(format!("ttl-avatar-worker-{idx}"))
+            .spawn(move || {
+                set_current_thread_below_normal();
+                loop {
+                    let next_item = match worker_rx.lock() {
+                        Ok(guard) => guard.recv().ok(),
+                        Err(_) => None,
+                    };
+                    let Some((client, url, fallback_urls)) = next_item else {
+                        break;
+                    };
+                    let image = client
+                        .call(
+                            "im.fetchAvatar",
+                            json!({ "url": url, "fallbackUrls": fallback_urls }),
+                            Duration::from_millis(12_000),
+                        )
+                        .ok()
+                        .filter(|res| res["ok"].as_bool().unwrap_or(false))
+                        .and_then(|res| res["pngBase64"].as_str().map(str::to_string))
+                        .and_then(|b64| decode_base64_bytes(&b64))
+                        .and_then(|bytes| decode_avatar_bytes_to_color_image(&bytes));
+                    let _ = worker_tx.send(WorkerMsg::AvatarLoaded { url, image });
+                    worker_ctx.request_repaint();
+                }
+            });
+    }
     req_tx
 }

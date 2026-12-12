@@ -634,6 +634,10 @@ function composeLayerTransformWithClientCrop(
     layout: 0, // LAYOUT_NONE
     canvasSize: { x: canvasW, y: canvasH },
     size: { x: rawW, y: rawH },
+    // Explicitly zero proto3_optional prepareClip because totalClip already incorporates any
+    // MediaSDK ApplyGameWindowClientClip insets; omitting prepareClip leaves MediaSDK's own
+    // normalized top clip active and double-crops the top edge of Game/Window captures.
+    prepareClip: { x: 0, y: 0, z: 0, w: 0 },
     fps,
     visible: safeLayer.visible !== false,
     locked: Boolean(safeLayer.locked),

@@ -639,9 +639,10 @@ function safeNonNegInt(raw) {
 function scoreImageUrlFormat(urlStr) {
   try {
     const pathname = new URL(urlStr).pathname.toLowerCase();
-    if (/\.(jpe?g|png)$/.test(pathname)) return 3;
-    if (/\.(webp|gif)$/.test(pathname)) return 2;
-    if (/\.(heic|heif|avif)$/.test(pathname)) return 0;
+    if (/\.(jpe?g|png)$/.test(pathname)) return 4;
+    if (/\.(webp|gif)$/.test(pathname)) return 3;
+    if (/\.avif$/.test(pathname)) return 2;
+    if (/\.(heic|heif)$/.test(pathname)) return 0;
     return 1;
   } catch {
     return 0;
@@ -658,16 +659,21 @@ function collectOrderedImageUrls(...imageObjs) {
       ? imgObj.url_list
       : Array.isArray(imgObj.urlList)
         ? imgObj.urlList
-        : [];
+        : Array.isArray(imgObj.urlListList)
+          ? imgObj.urlListList
+          : [];
     for (const raw of list) {
-      const u = String(raw || '').trim();
+      let u = String(raw || '').trim();
+      if (/^http:\/\//i.test(u)) {
+        u = 'https://' + u.slice(7);
+      }
       if (!/^https:\/\//i.test(u) || seen.has(u)) continue;
       seen.add(u);
       candidates.push({ url: u, score: scoreImageUrlFormat(u), order: order++ });
     }
   }
   candidates.sort((a, b) => b.score - a.score || a.order - b.order);
-  return candidates.slice(0, 4).map((c) => c.url);
+  return candidates.slice(0, 6).map((c) => c.url);
 }
 
 function selectPreferredImageUrl(...imageObjs) {
@@ -679,8 +685,8 @@ function extractFirstImageUrl(imgObj) {
   return selectPreferredImageUrl(imgObj);
 }
 
-function isSupportedRawAvatarBuffer(buf) {
-  if (!buf || buf.length < 12) return false;
+function detectAvatarImageMime(buf) {
+  if (!buf || buf.length < 12) return '';
   // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
     buf[0] === 0x89 &&
@@ -692,11 +698,11 @@ function isSupportedRawAvatarBuffer(buf) {
     buf[6] === 0x1a &&
     buf[7] === 0x0a
   ) {
-    return true;
+    return 'image/png';
   }
   // JPEG: FF D8 FF
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return true;
+    return 'image/jpeg';
   }
   // WebP: RIFF....WEBP
   if (
@@ -709,9 +715,46 @@ function isSupportedRawAvatarBuffer(buf) {
     buf[10] === 0x42 &&
     buf[11] === 0x50
   ) {
-    return true;
+    return 'image/webp';
   }
-  return false;
+  // GIF: GIF87a / GIF89a
+  if (
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  // BMP: BM
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  // ISO BMFF (AVIF / HEIC / HEIF): ....ftyp<brand>
+  if (buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) {
+    const brandWindow = buf.subarray(8, Math.min(buf.length, 32)).toString('ascii').toLowerCase();
+    if (brandWindow.includes('avif') || brandWindow.includes('avis')) {
+      return 'image/avif';
+    }
+    if (
+      brandWindow.includes('heic') ||
+      brandWindow.includes('heix') ||
+      brandWindow.includes('hevc') ||
+      brandWindow.includes('hevx') ||
+      brandWindow.includes('mif1') ||
+      brandWindow.includes('msf1')
+    ) {
+      return 'image/heic';
+    }
+  }
+  return '';
+}
+
+function isSupportedRawAvatarBuffer(buf) {
+  const mime = detectAvatarImageMime(buf);
+  return mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/webp';
 }
 
 function formatFanLevelRoman(level) {
@@ -1162,6 +1205,7 @@ module.exports = {
   createWebcastImCodec,
   collectOrderedImageUrls,
   selectPreferredImageUrl,
+  detectAvatarImageMime,
   isSupportedRawAvatarBuffer,
   buildImFetchUrl,
   buildImWebSocketUrl,

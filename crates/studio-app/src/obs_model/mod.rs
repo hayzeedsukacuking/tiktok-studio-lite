@@ -542,12 +542,10 @@ mod tests {
     }
 
     #[test]
-    fn new_game_layer_aspect_rule_chooses_fill_within_five_percent_otherwise_fit() {
+    fn new_game_layer_aspect_rule_fills_maximized_windows_without_crop_and_fits_wider_mismatches() {
         assert!(should_fill_new_game_layer(1920.0, 1080.0, 1920.0, 1080.0));
         assert!(should_fill_new_game_layer(1280.0, 700.0, 1920.0, 1080.0)); // ~2.86% diff
-        assert!(should_fill_new_game_layer(
-            1866.6666, 1000.0, 1920.0, 1080.0
-        )); // 5.0% diff
+        assert!(should_fill_new_game_layer(1920.0, 1009.0, 1920.0, 1080.0)); // ~7.04% maximized win11
         assert!(!should_fill_new_game_layer(1920.0, 1200.0, 1920.0, 1080.0)); // 10% diff
         assert!(!should_fill_new_game_layer(1024.0, 768.0, 1920.0, 1080.0)); // 25% diff
         assert!(!should_fill_new_game_layer(1920.0, 1080.0, 1080.0, 1920.0)); // portrait
@@ -581,9 +579,17 @@ mod tests {
         assert_eq!(updated.len(), 4);
         assert!(just_added.is_empty());
 
-        // g_near -> Fill (covers canvas, symmetric horizontal crop).
+        // g_near (2.86% diff) -> Fill full-canvas with zero edge crop so HUD corners stay intact.
         assert_eq!((layers[0].width, layers[0].height), (1920.0, 1080.0));
-        assert!(layers[0].crop_left > 0.0 && layers[0].crop_left == layers[0].crop_right);
+        assert_eq!(
+            (
+                layers[0].crop_left,
+                layers[0].crop_top,
+                layers[0].crop_right,
+                layers[0].crop_bottom
+            ),
+            (0.0, 0.0, 0.0, 0.0)
+        );
 
         // g_far (4:3) -> Fit (centered, no crop).
         assert_eq!((layers[1].width, layers[1].height), (1440.0, 1080.0));
@@ -1110,10 +1116,10 @@ mod tests {
             (0.0, 0.0, 1280.0, 720.0)
         );
 
-        // Fill-mode layer recomputes symmetric crop cleanly
+        // Fill-mode layer (ultrawide 1000x448 > 8.5% delta) recomputes symmetric crop cleanly
         let mut fill_game = test_layer("g2", 0.0, 0.0, 1280.0, 720.0);
         fill_game.kind = LayerKind::Game;
-        fill_game.source_width = 854.0;
+        fill_game.source_width = 1000.0;
         fill_game.source_height = 448.0;
         fill_game.fill_to_canvas(1280.0, 720.0);
         assert!(fill_game.crop_left > 20.0);
@@ -1377,5 +1383,81 @@ mod tests {
         // Disabled autoFitBounds skips adjustments
         layer.payload["autoFitBounds"] = json!(false);
         assert!(!apply_browser_auto_fit_bounds(&mut layer, &media));
+    }
+
+    #[test]
+    fn fill_stretch_fit_and_profile_heal_uncrop_maximized_game_sources() {
+        // Maximized windowed Minecraft (1920x1009 on 1920x1080) fills full-canvas with zero crop.
+        let mut mc = test_layer("mc", 0.0, 0.0, 1920.0, 1009.0);
+        mc.kind = LayerKind::Game;
+        mc.fill_to_canvas(1920.0, 1080.0);
+        assert_eq!(
+            (mc.x, mc.y, mc.width, mc.height),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(
+            (mc.crop_left, mc.crop_top, mc.crop_right, mc.crop_bottom),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+
+        // Runtime resize from maximized (1920x1009) to fullscreen (1920x1080) keeps full-canvas Fill.
+        let (src_changed, _geom_changed) =
+            apply_runtime_layer_resize(&mut mc, 1920.0, 1080.0, 1920.0, 1080.0);
+        assert!(src_changed);
+        assert_eq!(
+            (mc.x, mc.y, mc.width, mc.height),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!((mc.crop_left, mc.crop_right), (0.0, 0.0));
+
+        // Switching from Fill (ultrawide 2560x1080 with 320px side crops) to Stretch clears crops.
+        let mut wide = test_layer("wide", 0.0, 0.0, 2560.0, 1080.0);
+        wide.fill_to_canvas(1920.0, 1080.0);
+        assert_eq!((wide.crop_left, wide.crop_right), (320.0, 320.0));
+        wide.stretch_to_canvas(1920.0, 1080.0);
+        assert_eq!(
+            (
+                wide.crop_left,
+                wide.crop_top,
+                wide.crop_right,
+                wide.crop_bottom
+            ),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+
+        // Switching from Fill to Fit clears symmetric Fill crop so the full frame is shown.
+        wide.fill_to_canvas(1920.0, 1080.0);
+        assert_eq!((wide.crop_left, wide.crop_right), (320.0, 320.0));
+        wide.fit_to_canvas(1920.0, 1080.0);
+        assert_eq!((wide.crop_left, wide.crop_right), (0.0, 0.0));
+        assert_eq!((wide.width, wide.height), (1920.0, 810.0));
+
+        // Fit preserves an intentional asymmetric manual crop.
+        let mut manual = test_layer("manual", 0.0, 0.0, 1920.0, 1080.0);
+        manual.crop_left = 120.0;
+        manual.fit_to_canvas(1920.0, 1080.0);
+        assert_eq!(manual.crop_left, 120.0);
+
+        // Healing a saved legacy profile uncrops maximized 1920x1009 Minecraft while sparing 21:9.
+        let mut saved_mc = test_layer("saved_mc", 0.0, 0.0, 1920.0, 1080.0);
+        saved_mc.kind = LayerKind::Game;
+        saved_mc.source_width = 1920.0;
+        saved_mc.source_height = 1009.0;
+        saved_mc.crop_left = 63.111084;
+        saved_mc.crop_right = 63.111084;
+        assert!(saved_mc.heal_stale_maximized_fill_crop(1920.0, 1080.0));
+        assert_eq!((saved_mc.crop_left, saved_mc.crop_right), (0.0, 0.0));
+
+        let mut saved_wide = test_layer("saved_wide", 0.0, 0.0, 1920.0, 1080.0);
+        saved_wide.kind = LayerKind::Game;
+        saved_wide.source_width = 2560.0;
+        saved_wide.source_height = 1080.0;
+        saved_wide.crop_left = 320.0;
+        saved_wide.crop_right = 320.0;
+        assert!(!saved_wide.heal_stale_maximized_fill_crop(1920.0, 1080.0));
+        assert_eq!(
+            (saved_wide.crop_left, saved_wide.crop_right),
+            (320.0, 320.0)
+        );
     }
 }

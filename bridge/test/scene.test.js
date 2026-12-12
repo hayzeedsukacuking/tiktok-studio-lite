@@ -397,6 +397,7 @@ test('client-area window capture routes Minecraft Java/Bedrock to game hook, com
     dwmCrop
   );
   assert.deepEqual(fillAttr.size, { x: 986, y: 693 });
+  assert.deepEqual(fillAttr.prepareClip, { x: 0, y: 0, z: 0, w: 0 });
   assert.deepEqual(fillAttr.transform.clip, { x: 1, y: 84.75, z: 1, w: 54.75 });
   assert.ok(Math.abs(fillAttr.transform.scale.x - 1920 / 984) < 1e-6);
   assert.ok(Math.abs(fillAttr.transform.scale.y - 1080 / 553.5) < 1e-6);
@@ -422,6 +423,15 @@ test('client-area window capture routes Minecraft Java/Bedrock to game hook, com
   assert.equal(decodedGame.createParam.forbidGameInject, true);
   assert.equal(decodedGame.createParam.implVersion, 2);
   assert.equal(decodedGame.visualUniAttr.transform.clip.y, 84.75);
+  assert.deepEqual(
+    {
+      x: decodedGame.visualUniAttr.prepareClip.x,
+      y: decodedGame.visualUniAttr.prepareClip.y,
+      z: decodedGame.visualUniAttr.prepareClip.z,
+      w: decodedGame.visualUniAttr.prepareClip.w,
+    },
+    { x: 0, y: 0, z: 0, w: 0 }
+  );
 });
 
 test('resolveVisualClientCropState stays idempotent across repeated syncs with Fill/user crop on window and game-hook layers', () => {

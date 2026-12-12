@@ -274,12 +274,16 @@ pub(in crate::app) fn load_saved_profile(project_root: &Path) -> (ObsProfile, bo
         if prof.active_scene_idx >= prof.scenes.len() {
             prof.active_scene_idx = 0;
         }
-        // Legacy profiles may contain an absolute `image_path` on Browser layers.
-        // Clear it on load so Browser Source preview paths are always derived at runtime.
+        // Legacy profiles may contain an absolute `image_path` on Browser layers, or a stale
+        // symmetric Fill crop on maximized 16:9 games/windows (`1920x1009` on `1920x1080`).
+        let prof_w = prof.width as f32;
+        let prof_h = prof.height as f32;
         for scene in &mut prof.scenes {
             for layer in &mut scene.layers {
                 if layer.kind == LayerKind::Browser {
                     layer.image_path.clear();
+                } else {
+                    layer.heal_stale_maximized_fill_crop(prof_w, prof_h);
                 }
             }
         }
@@ -711,6 +715,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) live_chat_sending: bool,
     pub(in crate::app) avatar_worker_tx: mpsc::SyncSender<(Arc<BridgeClient>, String, Vec<String>)>,
     pub(in crate::app) avatar_textures: HashMap<String, TextureHandle>,
+    pub(in crate::app) avatar_tex_seq: u64,
     pub(in crate::app) avatar_raw_images: HashMap<String, image::RgbaImage>,
     pub(in crate::app) avatar_pending: HashSet<String>,
     pub(in crate::app) avatar_failed: HashMap<String, (Instant, u8)>,
@@ -999,6 +1004,7 @@ impl StudioLiteApp {
             live_chat_sending: false,
             avatar_worker_tx,
             avatar_textures: HashMap::new(),
+            avatar_tex_seq: 0,
             avatar_raw_images: HashMap::new(),
             avatar_pending: HashSet::new(),
             avatar_failed: HashMap::new(),

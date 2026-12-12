@@ -2,17 +2,135 @@
 
 module.exports = function createFeedRpcHandlers(ctx) {
   const {
+    BrowserWindow,
     buildRoomChatPayload,
+    detectAvatarImageMime,
     fetchRawCdnBinary,
     fetchRawHttpsBinary,
-    http,
-    https,
     isSupportedRawAvatarBuffer,
     liveIm,
     nativeImage,
+    redactUrl,
+    sendEvent,
     state,
     ttFetchJson,
   } = ctx;
+
+  let avatarDecodeChain = Promise.resolve();
+  let avatarWarnCount = 0;
+
+  async function ensureAvatarDecoderWindow() {
+    if (typeof BrowserWindow !== 'function') return null;
+    if (state.avatarDecoderWin && !state.avatarDecoderWin.isDestroyed()) {
+      return state.avatarDecoderWin;
+    }
+    const win = new BrowserWindow({
+      show: false,
+      width: 64,
+      height: 64,
+      useContentSize: true,
+      skipTaskbar: true,
+      frame: false,
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        offscreen: true,
+        backgroundThrottling: false,
+      },
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.on('closed', () => {
+      if (state.avatarDecoderWin === win) {
+        state.avatarDecoderWin = null;
+      }
+    });
+    await win.loadURL('data:text/html;charset=utf-8,<!doctype html><canvas id="c" width="64" height="64"></canvas>');
+    win.webContents.on('will-navigate', (e) => e.preventDefault());
+    state.avatarDecoderWin = win;
+    return win;
+  }
+
+  // Uses Chromium's built-in image decoder (WebP including animated/VP8X, AVIF, GIF, BMP, PNG, JPEG)
+  // to center-crop and rasterize any TikTok CDN avatar into a clean 64x64 PNG.
+  function decodeAvatarViaChromium(bodyBuffer, mime) {
+    const task = async () => {
+      const win = await ensureAvatarDecoderWindow();
+      if (!win || win.isDestroyed()) return '';
+      const b64 = bodyBuffer.toString('base64');
+      const safeMime = String(mime || 'image/webp').replace(/[^a-z0-9/+-]/gi, '');
+      const script = `
+        (async () => {
+          const bin = atob(${JSON.stringify(b64)});
+          const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          const blob = new Blob([arr], { type: ${JSON.stringify(safeMime)} });
+          const canvas = document.getElementById('c');
+          const c2d = canvas.getContext('2d');
+          const drawSquare = (src, w, h) => {
+            if (!w || !h) return '';
+            const side = Math.min(w, h);
+            const sx = Math.floor((w - side) / 2);
+            const sy = Math.floor((h - side) / 2);
+            c2d.clearRect(0, 0, 64, 64);
+            c2d.drawImage(src, sx, sy, side, side, 0, 0, 64, 64);
+            const dataUrl = canvas.toDataURL('image/png');
+            return dataUrl.startsWith('data:image/png;base64,') ? dataUrl.slice(22) : '';
+          };
+          try {
+            const bmp = await createImageBitmap(blob);
+            try {
+              return drawSquare(bmp, bmp.width || 0, bmp.height || 0);
+            } finally {
+              bmp.close();
+            }
+          } catch {
+            const objUrl = URL.createObjectURL(blob);
+            try {
+              const img = await new Promise((resolve, reject) => {
+                const el = new Image();
+                el.onload = () => resolve(el);
+                el.onerror = () => reject(new Error('img decode failed'));
+                el.src = objUrl;
+              });
+              return drawSquare(img, img.naturalWidth || 0, img.naturalHeight || 0);
+            } finally {
+              URL.revokeObjectURL(objUrl);
+            }
+          }
+        })()
+      `;
+      let timer = null;
+      try {
+        const out = await Promise.race([
+          win.webContents.executeJavaScript(script, true),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('avatar decode timeout')), 2500);
+          }),
+        ]);
+        return typeof out === 'string' && out.length > 0 ? out : '';
+      } catch (err) {
+        if (err && String(err.message || err).includes('timeout') && state.avatarDecoderWin === win) {
+          try {
+            if (!win.isDestroyed()) win.destroy();
+          } catch {
+            // Best-effort reset of wedged offscreen avatar decoder window.
+          }
+          state.avatarDecoderWin = null;
+        }
+        return '';
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const run = avatarDecodeChain.then(task, task);
+    avatarDecodeChain = run.then(
+      () => {},
+      () => {}
+    );
+    return run;
+  }
 
   return {
   'im.start': async (params) => {
@@ -31,7 +149,10 @@ module.exports = function createFeedRpcHandlers(ctx) {
     const seenCandidates = new Set();
 
     for (const raw of [rawPrimary, ...rawFallbacks]) {
-      const u = String(raw || '').trim();
+      let u = String(raw || '').trim();
+      if (/^http:\/\//i.test(u)) {
+        u = 'https://' + u.slice(7);
+      }
       if (!/^https:\/\//i.test(u) || u.length > 2048 || seenCandidates.has(u)) continue;
       try {
         const parsed = new URL(u);
@@ -46,8 +167,10 @@ module.exports = function createFeedRpcHandlers(ctx) {
         }
         seenCandidates.add(u);
         candidateUrls.push(u);
-        if (candidateUrls.length >= 4) break;
-      } catch {}
+        if (candidateUrls.length >= 6) break;
+      } catch {
+        // Ignore malformed candidate URLs.
+      }
     }
 
     if (candidateUrls.length === 0) {
@@ -65,17 +188,18 @@ module.exports = function createFeedRpcHandlers(ctx) {
     }
 
     let lastErr = 'avatar fetch failed';
+    let lastMime = '';
     for (const candidateUrl of candidateUrls) {
       try {
         let fetched = null;
         try {
-          fetched = await fetchRawHttpsBinary(candidateUrl, 6000);
+          fetched = await fetchRawHttpsBinary(candidateUrl, 4000);
         } catch {
           fetched = null;
         }
         if (!fetched || fetched.status >= 400 || !fetched.bodyBuffer || fetched.bodyBuffer.length === 0) {
           try {
-            fetched = await fetchRawCdnBinary(candidateUrl, 6000);
+            fetched = await fetchRawCdnBinary(candidateUrl, 4000);
           } catch (netErr) {
             lastErr = netErr instanceof Error ? netErr.message : String(netErr);
             continue;
@@ -86,9 +210,10 @@ module.exports = function createFeedRpcHandlers(ctx) {
           lastErr = `http ${status || 0}`;
           continue;
         }
-        // Prefer Electron nativeImage (PNG/JPEG) to downscale to crisp 64x64 square PNG;
-        // if CDN returned WebP (unsupported by Windows Electron nativeImage), forward raw bytes
-        // so the Rust image crate (webp/jpeg/png) decodes and crops natively.
+        const detectedMime = detectAvatarImageMime(bodyBuffer);
+        lastMime = detectedMime || 'unknown';
+
+        // 1. Fast path: Electron nativeImage handles PNG/JPEG in <1ms.
         let encodedBase64 = '';
         try {
           const img = nativeImage.createFromBuffer(bodyBuffer);
@@ -110,11 +235,27 @@ module.exports = function createFeedRpcHandlers(ctx) {
               encodedBase64 = pngBuf.toString('base64');
             }
           }
-        } catch {}
+        } catch {
+          // Fall through to Chromium canvas / raw decoder for WebP, AVIF, GIF, etc.
+        }
 
+        // 2. Universal Chromium canvas decoder: handles WebP (including animated/VP8X), AVIF, GIF, BMP.
+        if (
+          !encodedBase64 &&
+          detectedMime &&
+          detectedMime !== 'image/heic'
+        ) {
+          try {
+            encodedBase64 = await decodeAvatarViaChromium(bodyBuffer, detectedMime);
+          } catch {
+            encodedBase64 = '';
+          }
+        }
+
+        // 3. Raw passthrough fallback for headless/non-Electron environments (PNG/JPEG/WebP).
         if (!encodedBase64) {
           if (!isSupportedRawAvatarBuffer(bodyBuffer)) {
-            lastErr = 'unsupported image';
+            lastErr = `unsupported image (${lastMime})`;
             continue;
           }
           encodedBase64 = bodyBuffer.toString('base64');
@@ -132,6 +273,15 @@ module.exports = function createFeedRpcHandlers(ctx) {
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);
       }
+    }
+    if (avatarWarnCount < 5 && typeof sendEvent === 'function') {
+      avatarWarnCount += 1;
+      sendEvent('bridge.warn', {
+        stage: 'im.fetchAvatar',
+        url: typeof redactUrl === 'function' ? redactUrl(candidateUrls[0]) : '',
+        mime: lastMime,
+        message: lastErr,
+      });
     }
     return { ok: false, error: lastErr };
   },

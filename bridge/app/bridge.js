@@ -83,6 +83,7 @@ const {
   analyzeBitmapPixels,
   createWebcastImCodec,
   selectPreferredImageUrl,
+  detectAvatarImageMime,
   isSupportedRawAvatarBuffer,
   buildImFetchUrl,
   buildImWebSocketUrl,
@@ -330,6 +331,7 @@ const {
   http,
   https,
   path,
+  sanitizeBrowserUserAgent,
   selectPreferredImageUrl,
   sendEvent,
   session,
@@ -2829,6 +2831,7 @@ const rpcCtx = {
   createVisualForLayer,
   destroyBrowserSource,
   destroyEntryVisualFilters,
+  detectAvatarImageMime,
   electron,
   elevateMediaProcessPriorities,
   ensureCanvasReady,
@@ -2868,6 +2871,7 @@ const rpcCtx = {
   pushLiveStudioSei,
   qrStatusPriority,
   recordAppliedVisualUniAttr,
+  redactUrl,
   refreshVisualClientCrop,
   resolveAppAudioTarget,
   resolveAudioDeviceForChannel,
@@ -2904,6 +2908,14 @@ async function gracefulShutdown() {
   shuttingDown = true;
   liveIm.stop();
   destroyAllBrowserSources();
+  if (state.avatarDecoderWin && !state.avatarDecoderWin.isDestroyed()) {
+    try {
+      state.avatarDecoderWin.destroy();
+    } catch {
+      // Best-effort cleanup of offscreen avatar decoder window on shutdown.
+    }
+    state.avatarDecoderWin = null;
+  }
   clearAllGameFallbackTimers();
   clearAllVisualResyncTimers();
   try {
