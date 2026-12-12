@@ -58,6 +58,10 @@ function destroyBrowserSource(clientId, options = {}) {
       clearTimeout(rec.previewTimer);
       rec.previewTimer = null;
     }
+    if (rec.readyTimer) {
+      clearTimeout(rec.readyTimer);
+      rec.readyTimer = null;
+    }
     rec.pendingPng = null;
     rec.lastPng = null;
     try {
@@ -69,6 +73,7 @@ function destroyBrowserSource(clientId, options = {}) {
     }
   }
   if (deleteFiles) {
+    sendEvent('browser.status', { layerId: clientId, state: 'closed' });
     const frameDir = path.join(userDataDir, 'browser_frames');
     deleteBrowserFrameFiles(frameDir, clientId, (name, err) => {
       sendEvent('bridge.warn', {
@@ -233,6 +238,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         flushTimer: null,
         previewTimer: null,
         captureTimer: null,
+        readyTimer: null,
         url: validUrl,
         logDebug,
       };
@@ -459,6 +465,17 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         if (checkShuttingDown() || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
           return;
         }
+        if (rec.readyTimer) {
+          clearTimeout(rec.readyTimer);
+        }
+        // Brief settle after did-finish-load so overlay SPA scripts / WebSockets can connect
+        // before the UI marks the Browser Source as ready.
+        rec.readyTimer = setTimeout(() => {
+          rec.readyTimer = null;
+          if (!checkShuttingDown() && !win.isDestroyed() && state.browserWindows.get(clientId) === rec) {
+            sendEvent('browser.status', { layerId: clientId, state: 'ready' });
+          }
+        }, 450);
         win.webContents
           .capturePage()
           .then((img) => enqueueImageFrame(img, 'capturePage'))
@@ -469,6 +486,11 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         const safeFailed = redactUrl(failedUrl || validUrl);
         logDebug(`did-fail-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${safeFailed}`);
         if (isMainFrame !== false) {
+          if (rec.readyTimer) {
+            clearTimeout(rec.readyTimer);
+            rec.readyTimer = null;
+          }
+          sendEvent('browser.status', { layerId: clientId, state: 'error' });
           sendEvent('bridge.warn', {
             stage: 'browserSource',
             layerId: clientId,
@@ -479,6 +501,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       win.webContents.on('paint', (_evt, _dirty, image) => {
         enqueueImageFrame(image, 'paint');
       });
+      sendEvent('browser.status', { layerId: clientId, state: 'loading' });
       win.loadURL(validUrl).catch((e) => logDebug(`loadURL err=${redactInlineUrls(String(e))}`));
     }
 

@@ -17,6 +17,7 @@ impl StudioLiteApp {
         self.ui_modal_audio_filters(ctx);
         self.ui_modal_advanced_audio_properties(ctx);
         self.ui_modal_manage_broadcast(ctx);
+        self.ui_modal_obs_import(ctx);
         self.ui_modal_boost_cards(ctx);
         self.ui_modal_confirm(ctx);
         self.ui_modal_obs_settings(ctx);
@@ -120,6 +121,154 @@ impl StudioLiteApp {
             self.start_engine_cdn_install(rel, ctx);
         }
         self.engine_bootstrap_open = open || self.engine_download_inflight;
+    }
+
+    pub(in crate::app) fn ui_modal_obs_import(&mut self, ctx: &egui::Context) {
+        if !self.show_obs_import_modal {
+            return;
+        }
+        let mut open = self.show_obs_import_modal;
+        let mut trigger_browse = false;
+        let mut trigger_refresh = false;
+        let mut trigger_import = false;
+        let mut should_close = false;
+
+        show_studio_modal(
+            ctx,
+            "obs_import_scenes_modal",
+            "Import Scenes",
+            Some(ObsIcon::Scene),
+            480.0,
+            &mut open,
+            |ui, inner_w| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Detected Scene Collections (OBS Studio & Streamlabs)")
+                            .color(TEXT_SECONDARY)
+                            .size(11.5),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Refresh").clicked() {
+                            trigger_refresh = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                if self.obs_import_collections.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No local OBS Studio or Streamlabs Desktop collections detected. Use Browse to pick a .json scene collection, Streamlabs .overlay package, or Studio Lite profile.",
+                        )
+                        .color(TEXT_MUTED)
+                        .size(11.5),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("obs_import_collections_list")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            for col in &self.obs_import_collections {
+                                let col_path = col.path.to_string_lossy().into_owned();
+                                let selected = self.obs_import_selected_path == col_path;
+                                let row_label = format!("[{}] {}", col.app.label(), col.name);
+                                let resp = ui.selectable_label(selected, row_label);
+                                if resp.clicked() {
+                                    self.obs_import_selected_path = col_path;
+                                    self.obs_import_status = None;
+                                }
+                            }
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Scene Collection File (.json / .overlay)")
+                        .color(TEXT_SECONDARY)
+                        .size(11.5),
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.obs_import_selected_path)
+                            .desired_width((inner_w - 92.0).max(160.0))
+                            .margin(Margin::symmetric(8, 6)),
+                    );
+                    if modal_secondary_button(ui, "Browse...").clicked() {
+                        trigger_browse = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.obs_import_replace_scenes,
+                        false,
+                        "Add to existing scenes",
+                    );
+                    ui.radio_value(
+                        &mut self.obs_import_replace_scenes,
+                        true,
+                        "Replace current scenes",
+                    );
+                });
+
+                if let Some(status) = &self.obs_import_status {
+                    let is_ok = status.starts_with("Imported ");
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(status)
+                            .color(if is_ok {
+                                Color32::from_rgb(74, 222, 128)
+                            } else {
+                                Color32::from_rgb(248, 113, 113)
+                            })
+                            .size(11.5),
+                    );
+                }
+
+                let can_import = !self.obs_import_selected_path.trim().is_empty()
+                    && Path::new(self.obs_import_selected_path.trim()).is_file();
+                modal_footer_sep(ui, inner_w);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if modal_primary_button(ui, "Import", can_import).clicked() && can_import {
+                        trigger_import = true;
+                    }
+                    if modal_secondary_button(ui, "Close").clicked() {
+                        should_close = true;
+                    }
+                });
+            },
+        );
+
+        if trigger_refresh {
+            self.obs_import_collections = discover_obs_scene_collections();
+        }
+        if trigger_browse {
+            self.spawn_native_obs_scene_picker();
+        }
+        if trigger_import {
+            let path = PathBuf::from(self.obs_import_selected_path.trim());
+            let replace = self.obs_import_replace_scenes;
+            match self.import_obs_scene_collection_from_path(&path, replace) {
+                Ok(summary) => {
+                    if summary.contains("skipped ") {
+                        self.obs_import_status = Some(summary);
+                    } else {
+                        self.obs_import_status = None;
+                        should_close = true;
+                    }
+                }
+                Err(err) => {
+                    self.obs_import_status = Some(err);
+                }
+            }
+        }
+        if should_close || !open {
+            self.show_obs_import_modal = false;
+        }
     }
 
     pub(in crate::app) fn ui_modal_unsupported_runtime(&mut self, ctx: &egui::Context) {

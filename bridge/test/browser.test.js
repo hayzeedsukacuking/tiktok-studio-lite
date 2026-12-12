@@ -89,6 +89,8 @@ const {
   BROWSER_DEBUG_LOG_KEEP_BYTES,
   truncateDebugLogBuffer,
   buildBrowserVisibilityOverrideScript,
+  ST_SURFACE_RETRY_COOLDOWN_MS,
+  shouldSkipStSurfaceRetry,
   orderVisualIdsTopToBottom,
 } = require('../app/protocol_core.js');
 const createBrowserSourceRuntime = require('../app/runtime/browser_source.js');
@@ -540,9 +542,243 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
     runtime.destroyBrowserSource('browser_test_1', { deleteFiles: true });
     assert.equal(fs.existsSync(latestPath), false);
     assert.equal(fs.existsSync(debugLogPath), false);
-    assert.equal(events.length, 0);
+    assert.deepEqual(
+      events.filter((e) => e.name === 'browser.status').map((e) => e.data.state),
+      ['loading', 'closed']
+    );
+    assert.equal(events.filter((e) => e.name === 'bridge.warn').length, 0);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('shouldSkipStSurfaceRetry enforces cooldown for repeated headless STService timeouts', () => {
+  const t0 = 1_700_000_000_000;
+  assert.equal(shouldSkipStSurfaceRetry('', 0, '1:1920x1080', t0), false);
+  assert.equal(shouldSkipStSurfaceRetry('1:1920x1080', t0, '1:1920x1080', t0 + 1000), true);
+  assert.equal(
+    shouldSkipStSurfaceRetry('1:1920x1080', t0, '1:1920x1080', t0 + ST_SURFACE_RETRY_COOLDOWN_MS - 1),
+    true
+  );
+  assert.equal(
+    shouldSkipStSurfaceRetry('1:1920x1080', t0, '1:1920x1080', t0 + ST_SURFACE_RETRY_COOLDOWN_MS),
+    false
+  );
+  // Different canvas resolution or previewId must still attempt once
+  assert.equal(shouldSkipStSurfaceRetry('1:1920x1080', t0, '1:1080x1920', t0 + 1000), false);
+  assert.equal(shouldSkipStSurfaceRetry('1:1920x1080', t0, '2:1920x1080', t0 + 1000), false);
+});
+
+test('pure protocol payload builders execute without main-bundle.js (catches missing cross-module helpers)', () => {
+  const audioParam = buildAudioSettingParam({
+    volume: 1.5,
+    muted: false,
+    syncOffsetMs: 120,
+    mono: true,
+    balance: -0.25,
+    monitorType: 2,
+  });
+  assert.equal(audioParam.volume, 1.5);
+  assert.equal(audioParam.balanceing, -0.25);
+  assert.equal(audioParam.syncOffset, 120);
+  assert.equal(audioParam.downMixMono, true);
+
+  const fav = buildFavCreateParam({ mediaPath: 'C:\\video.mp4', mediaVolume: 0.8, mediaLoop: true });
+  assert.equal(fav.materialParam.path, 'C:\\video.mp4');
+  assert.equal(fav.audioSetting.volume, 0.8);
+
+  const rec = buildRecordStreamConfig({
+    streamId: 'rec_1',
+    outputPath: 'C:\\out.mp4',
+    width: 1920,
+    height: 1080,
+  });
+  assert.equal(rec.streamConfig.streamId, 'rec_1');
+
+  const flt = buildVisualFilterPayload({ kind: 'chroma_key', similarity: 40, opacity: 90 });
+  assert.ok(flt && flt.filterType === VISUAL_FILTER_TYPE.VISUAL_FILTER_CHROMA_KEY);
+
+  const tr = buildCanvasTransitionFilterPayload({ kind: 'fade', durationMs: 300 });
+  assert.ok(tr && typeof tr === 'object');
+});
+
+test('all bridge/app JS modules have zero undeclared cross-module symbol references', () => {
+  const appDir = path.join(__dirname, '..', 'app');
+  const jsFiles = [];
+  const walk = (d) => {
+    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+      if (ent.name === 'node_modules') continue;
+      const full = path.join(d, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.name.endsWith('.js') && ent.name !== 'browser_source_preload.js') {
+        jsFiles.push(full);
+      }
+    }
+  };
+  walk(appDir);
+
+  const stripNonCode = (src) => {
+    let out = '';
+    for (let i = 0; i < src.length; ) {
+      const c = src[i];
+      const next = src[i + 1];
+      if (c === '/' && next === '/') {
+        while (i < src.length && src[i] !== '\n') { out += ' '; i += 1; }
+        continue;
+      }
+      if (c === '/' && next === '*') {
+        out += '  '; i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+          out += src[i] === '\n' ? '\n' : ' '; i += 1;
+        }
+        if (i < src.length) { out += '  '; i += 2; }
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        const q = c; out += ' '; i += 1;
+        while (i < src.length && src[i] !== q) {
+          if (src[i] === '\\') { out += '  '; i += 2; continue; }
+          out += src[i] === '\n' ? '\n' : ' '; i += 1;
+        }
+        if (i < src.length) { out += ' '; i += 1; }
+        continue;
+      }
+      if (c === '`') {
+        out += ' '; i += 1;
+        while (i < src.length && src[i] !== '`') {
+          if (src[i] === '\\') { out += '  '; i += 2; continue; }
+          if (src[i] === '$' && src[i + 1] === '{') {
+            out += '  '; i += 2;
+            let depth = 1;
+            while (i < src.length && depth > 0) {
+              if (src[i] === '{') depth += 1;
+              else if (src[i] === '}') {
+                depth -= 1;
+                if (depth === 0) { out += ' '; i += 1; break; }
+              }
+              if (src[i] === "'" || src[i] === '"') {
+                const q2 = src[i]; out += ' '; i += 1;
+                while (i < src.length && src[i] !== q2) {
+                  if (src[i] === '\\') { out += '  '; i += 2; continue; }
+                  out += src[i] === '\n' ? '\n' : ' '; i += 1;
+                }
+                if (i < src.length) { out += ' '; i += 1; }
+                continue;
+              }
+              out += src[i]; i += 1;
+            }
+            continue;
+          }
+          out += src[i] === '\n' ? '\n' : ' '; i += 1;
+        }
+        if (i < src.length) { out += ' '; i += 1; }
+        continue;
+      }
+      if (c === '/' && next !== '/' && next !== '*') {
+        const prevTrim = out.trimEnd();
+        const prevCh = prevTrim[prevTrim.length - 1] || '';
+        const prevWordM = prevTrim.match(/([A-Za-z_$][A-Za-z0-9_$]*)$/);
+        const prevWord = prevWordM ? prevWordM[1] : '';
+        if (
+          !prevCh ||
+          '(=,[!&|?:;{}\n'.includes(prevCh) ||
+          ['return', 'case', 'throw', 'typeof', 'void', 'in', 'of', 'new', 'else', 'do'].includes(prevWord)
+        ) {
+          out += ' '; i += 1;
+          let inClass = false;
+          while (i < src.length && (inClass || src[i] !== '/')) {
+            if (src[i] === '\\') { out += '  '; i += 2; continue; }
+            if (src[i] === '[') inClass = true;
+            else if (src[i] === ']') inClass = false;
+            if (src[i] === '\n') break;
+            out += ' '; i += 1;
+          }
+          if (i < src.length && src[i] === '/') { out += ' '; i += 1; }
+          while (i < src.length && /[a-z]/i.test(src[i])) { out += ' '; i += 1; }
+          continue;
+        }
+      }
+      out += c; i += 1;
+    }
+    return out;
+  };
+
+  const collectLocalDecls = (code) => {
+    const decl = new Set();
+    for (const m of code.matchAll(/\b(?:function\*?|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+      decl.add(m[1]);
+    }
+    for (const m of code.matchAll(/\b(?:const|let|var)\s*\{([\s\S]*?)\}\s*=/g)) {
+      for (const part of m[1].split(',')) {
+        const name = part.split('=')[0].trim().split(':').pop().trim().replace(/^\.\.\./, '');
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) decl.add(name);
+      }
+    }
+    for (const m of code.matchAll(/\b(?:const|let|var)\s*\[([\s\S]*?)\]\s*=/g)) {
+      for (const part of m[1].split(',')) {
+        const name = part.split('=')[0].trim().replace(/^\.\.\./, '');
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) decl.add(name);
+      }
+    }
+    for (const m of code.matchAll(/(?:function\s*\w*\s*|catch\s*|\b[A-Za-z_$][A-Za-z0-9_$]*\s*)\(([^()]*)\)\s*\{/g)) {
+      for (const id of m[1].matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) decl.add(id[0]);
+    }
+    for (const m of code.matchAll(/function\s*\w*\s*\(\s*\{([\s\S]*?)\}\s*=\s*\{\}\s*\)/g)) {
+      for (const part of m[1].split(',')) {
+        const name = part.split('=')[0].trim().split(':').pop().trim().replace(/^\.\.\./, '');
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) decl.add(name);
+      }
+    }
+    for (const m of code.matchAll(/\(([^()]*)\)\s*=>/g)) {
+      for (const id of m[1].matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) decl.add(id[0]);
+    }
+    for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>/g)) decl.add(m[1]);
+    for (const m of code.matchAll(/\bfor\s*\(\s*(?:const|let|var)\s+([^;()]+?)\s+(?:of|in)\b/g)) {
+      for (const id of m[1].matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) decl.add(id[0]);
+    }
+    return decl;
+  };
+
+  // Collect every top-level function/const/let symbol defined across all bridge/app modules
+  const repoCrossSymbols = new Set();
+  const parsedFiles = jsFiles.map((full) => {
+    const rel = path.relative(appDir, full);
+    const code = stripNonCode(fs.readFileSync(full, 'utf8'));
+    const decl = collectLocalDecls(code);
+    for (const m of code.matchAll(/^(?:\s{0,2})(?:async\s+function|function|const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm)) {
+      if (m[1].length >= 3) repoCrossSymbols.add(m[1]);
+    }
+    return { rel, code, decl };
+  });
+
+  // Always include key Node/Electron/bridge symbols that must be imported or injected via ctx
+  for (const s of [
+    'fs', 'http', 'https', 'net', 'tls', 'os', 'path', 'crypto', 'execFile',
+    'electron', 'app', 'session', 'BrowserWindow', 'nativeImage', 'webFrameMain',
+    'shuttingDown', 'userDataDir', 'state', 'clampFinite',
+  ]) {
+    repoCrossSymbols.add(s);
+  }
+
+  for (const { rel, code, decl } of parsedFiles) {
+    const missing = [];
+    for (const sym of repoCrossSymbols) {
+      if (decl.has(sym)) continue;
+      const re = new RegExp(`(?<![.\\w$])${sym}\\b(?!\\s*:)`, 'g');
+      let m;
+      while ((m = re.exec(code)) !== null) {
+        // Skip object method declarations like `sym(...) {`
+        const after = code.slice(m.index + sym.length, m.index + sym.length + 40).trimStart();
+        const before = code.slice(Math.max(0, m.index - 10), m.index).trimEnd();
+        const prevCh = before[before.length - 1] || '';
+        if (/^\([^()]*\)\s*\{/.test(after) && (prevCh === '{' || prevCh === ',' || prevCh === '}')) {
+          continue;
+        }
+        missing.push(sym);
+        break;
+      }
+    }
+    assert.deepEqual(missing, [], `${rel} references cross-module symbols without declaring/importing them`);
   }
 });
 

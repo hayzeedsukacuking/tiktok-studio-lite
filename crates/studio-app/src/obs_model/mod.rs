@@ -1,12 +1,14 @@
 mod audio;
 mod hotkeys;
 mod live_feed;
+mod obs_import;
 mod profile;
 mod scene;
 
 pub use audio::*;
 pub use hotkeys::*;
 pub use live_feed::*;
+pub use obs_import::*;
 pub use profile::*;
 pub use scene::*;
 

@@ -157,7 +157,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
     await ensureCanvasReady(width, height, fps, layoutMode);
 
     state.previewEnabled = previewEnabled;
-    await ensureHeadlessSharedTextureSurface(width, height);
+    // Run STService shared-texture negotiation concurrently with layer creation so adding a
+    // Browser Source spawns its offscreen BrowserWindow immediately without waiting on STService.
+    const stSurfacePromise = ensureHeadlessSharedTextureSurface(width, height).catch(() => false);
 
     const desiredLayers = Array.isArray(params.layers) ? params.layers : [];
     const desiredIds = new Set(desiredLayers.map((l) => String(l.id)));
@@ -282,9 +284,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
       });
     }
 
-    const needsMonitors = desiredLayers.some(
-      (l) => String(l.kind || 'monitor').trim().toLowerCase() === 'monitor'
-    );
+    const needsMonitors = desiredLayers.some((l) => {
+      if (String(l.kind || 'monitor').trim().toLowerCase() !== 'monitor') return false;
+      const ex = state.visualLayerMap.get(String(l.id));
+      return !ex || ex.signature !== buildSceneLayerSignature(l);
+    });
     const hasAppAudio = desiredAudios.some(
       (a) => a && String(a.kind || '').trim().toLowerCase() === 'app'
     );
@@ -813,6 +817,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     }
 
     state.activeAudioIds = Array.from(state.audioChannelMap.values()).map((v) => v.audioId);
+    await stSurfacePromise;
 
     return {
       synced: true,
@@ -855,6 +860,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     if (!rec || !rec.win || rec.win.isDestroyed()) {
       return { refreshed: false };
     }
+    sendEvent('browser.status', { layerId: clientId, state: 'loading' });
     rec.win.webContents.reloadIgnoringCache();
     return { refreshed: true };
   },

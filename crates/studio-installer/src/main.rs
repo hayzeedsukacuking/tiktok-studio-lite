@@ -1036,7 +1036,12 @@ fn main() -> eframe::Result<()> {
             visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, TIKTOK_CYAN);
             visuals.widgets.active.bg_fill = TIKTOK_ROSE;
             visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, TIKTOK_ROSE_HOVER);
-            cc.egui_ctx.set_visuals(visuals);
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
+            cc.egui_ctx
+                .set_visuals_of(egui::Theme::Dark, visuals.clone());
+            cc.egui_ctx.set_visuals_of(egui::Theme::Light, visuals);
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
             Ok(Box::new(SetupApp::new(uninstall_mode)))
         }),
     )

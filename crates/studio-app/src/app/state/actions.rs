@@ -1309,6 +1309,9 @@ impl StudioLiteApp {
         if self.add_source_kind == LayerKind::Browser {
             let (bw, bh) =
                 default_browser_source_dimensions(self.profile.width, self.profile.height);
+            self.add_source_browser_url.clear();
+            self.add_source_browser_css.clear();
+            self.add_source_browser_muted = false;
             self.add_source_browser_w = bw;
             self.add_source_browser_h = bh;
         }

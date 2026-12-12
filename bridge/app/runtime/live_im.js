@@ -3,6 +3,7 @@
 module.exports = function createLiveImRuntime(ctx) {
   const {
     TIKTOK_STUDIO_AID,
+    app,
     buildImFetchUrl,
     buildImWebSocketUrl,
     createWebcastImCodec,
@@ -11,6 +12,7 @@ module.exports = function createLiveImRuntime(ctx) {
     getInstalledStudioVersion,
     net,
     sendEvent,
+    session,
     state,
     syncSessionCookiesAcrossDomains,
     tls,

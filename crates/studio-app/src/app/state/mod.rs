@@ -155,6 +155,7 @@ pub(in crate::app) enum WorkerMsg {
         path: String,
     },
     AlertBgImagePicked(String),
+    ObsSceneFilePicked(String),
     RecordingStarted {
         stream_id: String,
         output_path: String,
@@ -593,6 +594,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) preview_frames_after_sync: u32,
     pub(in crate::app) scene_dirty: bool,
     pub(in crate::app) last_scene_sync: Instant,
+    pub(in crate::app) browser_loading_layers: HashMap<String, Instant>,
     pub(in crate::app) last_slideshow_tick: Instant,
     pub(in crate::app) auto_screenshot_path: Option<PathBuf>,
     pub(in crate::app) auto_screenshot_requested: bool,
@@ -614,6 +616,11 @@ pub struct StudioLiteApp {
 
     // Modals & Clipboards
     pub(in crate::app) show_manage_broadcast_modal: bool,
+    pub(in crate::app) show_obs_import_modal: bool,
+    pub(in crate::app) obs_import_collections: Vec<ObsCollectionFile>,
+    pub(in crate::app) obs_import_selected_path: String,
+    pub(in crate::app) obs_import_replace_scenes: bool,
+    pub(in crate::app) obs_import_status: Option<String>,
     pub(in crate::app) show_advanced_audio_modal: bool,
     pub(in crate::app) show_add_source_modal: bool,
     pub(in crate::app) add_source_kind: LayerKind,
@@ -874,6 +881,7 @@ impl StudioLiteApp {
             preview_frames_after_sync: 0,
             scene_dirty: false,
             last_scene_sync: Instant::now(),
+            browser_loading_layers: HashMap::new(),
             last_slideshow_tick: Instant::now(),
             auto_screenshot_path,
             auto_screenshot_requested: false,
@@ -889,6 +897,11 @@ impl StudioLiteApp {
             record_output_path: String::new(),
             active_record_stream_id: String::new(),
             show_manage_broadcast_modal: auto_open_broadcast,
+            show_obs_import_modal: false,
+            obs_import_collections: Vec::new(),
+            obs_import_selected_path: String::new(),
+            obs_import_replace_scenes: false,
+            obs_import_status: None,
             show_advanced_audio_modal: false,
             show_add_source_modal: auto_open_add_source,
             add_source_kind: if auto_open_add_source {

@@ -649,6 +649,32 @@ impl StudioLiteApp {
             self.profile.active_scene_idx += 1;
             self.save_profile();
         }
+        footer_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let obs_btn = egui::Button::new(
+                RichText::new("Import")
+                    .color(TEXT_SECONDARY)
+                    .size(10.5)
+                    .strong(),
+            )
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(50.0, 22.0));
+            if ui
+                .add(obs_btn)
+                .on_hover_text("Import scenes (OBS Studio, Streamlabs, Studio Lite)")
+                .clicked()
+            {
+                self.obs_import_collections = discover_obs_scene_collections();
+                if self.obs_import_selected_path.is_empty()
+                    && let Some(first) = self.obs_import_collections.first()
+                {
+                    self.obs_import_selected_path = first.path.to_string_lossy().into_owned();
+                }
+                self.obs_import_status = None;
+                self.show_obs_import_modal = true;
+            }
+        });
     }
 
     pub(in crate::app) fn ui_dock_sources(&mut self, ui: &mut egui::Ui, inner_rect: Rect) {
@@ -802,9 +828,19 @@ impl StudioLiteApp {
                         Vec2::splat(23.0),
                     );
 
+                    let browser_is_loading = layer.kind == LayerKind::Browser
+                        && self
+                            .browser_loading_layers
+                            .get(&layer.id)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+                    let name_max_x = if browser_is_loading {
+                        (eye_rect.min.x - 58.0).max(x + 12.0)
+                    } else {
+                        (eye_rect.min.x - 4.0).max(x + 12.0)
+                    };
                     let name_clip = Rect::from_min_max(
                         Pos2::new(x, row_rect.min.y),
-                        Pos2::new((eye_rect.min.x - 4.0).max(x + 12.0), row_rect.max.y),
+                        Pos2::new(name_max_x, row_rect.max.y),
                     );
                     let name_col = if is_sel {
                         Color32::WHITE
@@ -823,6 +859,25 @@ impl StudioLiteApp {
                         galley,
                         name_col,
                     );
+                    if browser_is_loading {
+                        let load_col = if is_sel {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+                        } else {
+                            TEXT_MUTED
+                        };
+                        let load_galley = ui.painter().layout_no_wrap(
+                            "Loading...".to_string(),
+                            FontId::proportional(10.0),
+                            load_col,
+                        );
+                        let lx = (eye_rect.min.x - load_galley.size().x - 6.0)
+                            .max(name_clip.max.x + 2.0);
+                        ui.painter().galley(
+                            Pos2::new(lx, row_rect.center().y - load_galley.size().y * 0.5),
+                            load_galley,
+                            load_col,
+                        );
+                    }
 
                     let eye_resp = ui
                         .interact(eye_rect, row_resp.id.with("eye"), Sense::click())

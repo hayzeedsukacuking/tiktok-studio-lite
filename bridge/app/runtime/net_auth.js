@@ -12,6 +12,7 @@ module.exports = function createNetAuthRuntime(ctx) {
     debugBridgeCatch,
     electron,
     fs,
+    http,
     https,
     path,
     selectPreferredImageUrl,

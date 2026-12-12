@@ -2,6 +2,20 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
+## [1.5.2] - 2026-12-12
+
+### Added
+- Added **Import Scenes** (`Import` button in the Scenes dock) supporting **OBS Studio** (`%APPDATA%\obs-studio\basic\scenes\*.json`), **Streamlabs Desktop** (`%APPDATA%\slobs-client\SceneCollections\*.json` with `manifest.json` collection names + Dual Output/Folders + exported `.overlay` ZIP packages with bundled assets), and **TikTok LIVE Studio Lite** profile backups (`obs_studio_profile.json`), with Add/Replace import modes and full conversion of Display/Game/Window/Camera/Browser/Image/Media/Color/Text/Slideshow/Nested Scene/Group sources, transforms/crops/bounds/alignment, and visual filters.
+
+### Fixed
+- Fixed remaining `v1.5.0` JS modularization missing-reference bugs across `bridge/app/`: exported `clampFinite` from `protocol/stream_audio.js` (fixing `Scene sync failed: clampFinite is not defined` in `buildAudioSettingParam`), injected `app` and `session` into `runtime/live_im.js`, and injected `http` into `runtime/net_auth.js`.
+- Eliminated a 2.5-second startup stall when adding or editing Browser Sources (Saweria, SociaBuzz, custom overlays) caused by `mediasdk.syncObsScene` blocking sequentially on `ensureHeadlessSharedTextureSurface` timeout (`2500 ms`) with no retry cooldown. Reduced timeout to `500 ms`, added a 60-second failure cooldown (`shouldSkipStSurfaceRetry`), ran shared-texture negotiation in parallel with visual layer creation, and skipped redundant `ls_monitor.EnumMonitors` calls when existing monitors are unchanged.
+- Triggered immediate scene sync (`trigger_scene_sync`) when adding a Browser Source or committing a URL edit instead of waiting for the 250 ms `scene_dirty` debounce.
+- Added `browser.status` (`loading` / `ready` / `error` / `closed`) bridge events and a compact `Loading...` indicator on Browser Source rows in the Sources dock until the page finishes loading and settling.
+- Cleared the Create Browser URL input (and removed template placeholder text) whenever opening the dialog so previously entered overlay URLs never persist or leak on stream.
+- Locked both `studio-app` (including the Live Feed pop-out window) and `studio-installer` to the dark studio theme and dark Windows title bar even when Windows is set to Light Mode.
+- Fixed GitHub Actions CI (`cargo-deny` on `ubuntu-latest` scoped to `x86_64-pc-windows-msvc`, updated yanked `owned_ttf_parser` / `ab_glyph`) and `release.yml` optional signing secret check.
+
 ## [1.5.1] - 2026-12-12
 
 ### Fixed

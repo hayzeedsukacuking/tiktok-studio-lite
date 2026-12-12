@@ -53,14 +53,20 @@ pub(crate) fn configure_studio_theme(ctx: &egui::Context) {
 
     visuals.selection.bg_fill = OBS_BLUE_SELECTED;
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    ctx.set_visuals(visuals);
 
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(6.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.interact_size.y = DOCK_BUTTON_H;
     style.spacing.window_margin = Margin::same(14);
-    ctx.set_style(style);
+
+    // Lock the UI and native Windows title bar to dark theme regardless of Windows Light/Dark
+    // system settings, and populate both theme slots so popups/menus can never fall back to white.
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
 }
 
 /// Renders a cohesive dark studio floating dialog with custom integrated header strip
@@ -428,4 +434,31 @@ pub(in crate::app) fn layer_menu_items(
         }
     }
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configure_studio_theme_stays_dark_under_windows_light_mode() {
+        let ctx = egui::Context::default();
+        configure_studio_theme(&ctx);
+
+        let input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        ctx.begin_pass(input);
+        let active_theme = ctx.theme();
+        let active_style = ctx.style();
+        let light_slot_style = ctx.style_of(egui::Theme::Light);
+        let _ = ctx.end_pass();
+
+        assert_eq!(active_theme, egui::Theme::Dark);
+        assert!(active_style.visuals.dark_mode);
+        assert_eq!(active_style.visuals.window_fill, BG_DOCK);
+        assert!(light_slot_style.visuals.dark_mode);
+        assert_eq!(light_slot_style.visuals.window_fill, BG_DOCK);
+    }
 }

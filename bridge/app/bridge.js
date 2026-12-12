@@ -35,6 +35,8 @@ const {
   BROWSER_DEBUG_LOG_KEEP_BYTES,
   truncateDebugLogBuffer,
   buildBrowserVisibilityOverrideScript,
+  ST_SURFACE_RETRY_COOLDOWN_MS,
+  shouldSkipStSurfaceRetry,
   orderVisualIdsTopToBottom,
   DEFAULT_AUDIO_DEVICE_ID,
   isDefaultAudioDeviceId,
@@ -233,6 +235,8 @@ const state = {
   stTextureHeight: 0,
   stTextureId: '',
   stTextureSeq: 0,
+  stFailedKey: '',
+  stFailedAt: 0,
   // clientLayerId -> { visualId, kind, effectiveType, backend, method, windowParam, matchedLive, clientCrop, sourceWidth, sourceHeight, layer, signature }
   visualLayerMap: new Map(),
   // clientLayerId -> { win, visualId, slot, lastPaintAt, frameDir, safeId, url }
@@ -323,6 +327,7 @@ const {
   debugBridgeCatch,
   electron,
   fs,
+  http,
   https,
   path,
   selectPreferredImageUrl,
@@ -334,6 +339,7 @@ const {
 
 const { liveIm } = createLiveImRuntime({
   TIKTOK_STUDIO_AID,
+  app,
   buildImFetchUrl,
   buildImWebSocketUrl,
   createWebcastImCodec,
@@ -342,6 +348,7 @@ const { liveIm } = createLiveImRuntime({
   getInstalledStudioVersion,
   net,
   sendEvent,
+  session,
   state,
   syncSessionCookiesAcrossDomains,
   tls,
@@ -664,6 +671,8 @@ function loadMediaSdkAddon() {
       state.stTextureWidth = 0;
       state.stTextureHeight = 0;
       state.stTextureId = '';
+      state.stFailedKey = '';
+      state.stFailedAt = 0;
       if (stPendingConfirm) {
         clearTimeout(stPendingConfirm.timer);
         stPendingConfirm.resolve({ ok: false, stage: 'disconnected' });
@@ -1984,6 +1993,19 @@ async function ensureHeadlessSharedTextureSurface(width, height) {
     return true;
   }
 
+  const targetKey = `${previewIdNum}:${width}x${height}`;
+  if (
+    shouldSkipStSurfaceRetry(
+      state.stFailedKey,
+      state.stFailedAt,
+      targetKey,
+      Date.now(),
+      ST_SURFACE_RETRY_COOLDOWN_MS
+    )
+  ) {
+    return false;
+  }
+
   const rc = loadMediaSdkAddon();
   const textureId = `texture_${process.pid}_${++state.stTextureSeq}`;
   if (stPendingConfirm) {
@@ -1998,7 +2020,7 @@ async function ensureHeadlessSharedTextureSurface(width, height) {
         stPendingConfirm = null;
       }
       resolve({ ok: false, stage: 'timeout' });
-    }, 2500);
+    }, 500);
     stPendingConfirm = { textureId, resolve, timer };
   });
 
@@ -2021,6 +2043,8 @@ async function ensureHeadlessSharedTextureSurface(width, height) {
       clearTimeout(stPendingConfirm.timer);
       stPendingConfirm = null;
     }
+    state.stFailedKey = targetKey;
+    state.stFailedAt = Date.now();
     return false;
   }
 
@@ -2029,11 +2053,15 @@ async function ensureHeadlessSharedTextureSurface(width, height) {
     state.stPreviewId = previewIdNum;
     state.stTextureWidth = width;
     state.stTextureHeight = height;
+    state.stFailedKey = '';
+    state.stFailedAt = 0;
     await callMediaSdk('ls_config.EnablePreview', { enable: true }).catch((err) =>
       debugBridgeCatch('ensureHeadlessSharedTextureSurface.enablePreview', err)
     );
     return true;
   }
+  state.stFailedKey = targetKey;
+  state.stFailedAt = Date.now();
   return false;
 }
 

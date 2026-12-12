@@ -1,6 +1,7 @@
 'use strict';
 
 const {
+  clampFinite,
   isSelfStudioWindow,
   normalizeExeBasename,
   normalizeHwndKey,
@@ -799,12 +800,6 @@ function analyzeBitmapPixels(bgraBuffer, width, height) {
     nonBlackRatio,
     meanLuma,
   };
-}
-
-function clampFinite(val, min, max, fallback) {
-  const n = Number(val);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.min(max, n));
 }
 
 // Verified against TikTok LIVE Studio 1.41.2 (mediasdk_proto.json & 31530.7cbf40ea.js module 872069)

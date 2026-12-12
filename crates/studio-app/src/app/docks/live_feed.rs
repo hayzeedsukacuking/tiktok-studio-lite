@@ -612,6 +612,11 @@ impl StudioLiteApp {
             }
             let vp_id = egui::ViewportId::from_hash_of("tiktok_live_feed_popout_v1");
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                if self.live_feed_applied_transparency.is_none() {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(
+                        egui::SystemTheme::Dark,
+                    ));
+                }
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
                     // Closing the detached window cleanly re-docks Live Feed into the main window
                     self.live_feed_popped_out = false;

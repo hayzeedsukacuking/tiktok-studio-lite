@@ -655,6 +655,26 @@ function buildBrowserVisibilityOverrideScript() {
   })();`;
 }
 
+const ST_SURFACE_RETRY_COOLDOWN_MS = 60 * 1000;
+
+// Skips repeated headless STService texture-creation stalls for the same (previewId, size)
+// after a recent timeout so adding/editing Browser Sources never blocks for seconds.
+function shouldSkipStSurfaceRetry(
+  failedKey,
+  failedAt,
+  targetKey,
+  nowMs = Date.now(),
+  cooldownMs = ST_SURFACE_RETRY_COOLDOWN_MS
+) {
+  if (!failedKey || !targetKey || failedKey !== targetKey) {
+    return false;
+  }
+  const at = Number(failedAt) || 0;
+  if (at <= 0) return false;
+  const elapsed = Number(nowMs) - at;
+  return elapsed >= 0 && elapsed < Math.max(0, Number(cooldownMs) || 0);
+}
+
 // OBS / studio-app stores scene layers bottom-to-top (`layers[len-1]` is the top row in Sources
 // and renders on top). MediaSDK `ls_layout.ResetOrder` expects front-to-back (`visualIds[0]`
 // renders on top), so we reverse before sending.
@@ -682,4 +702,6 @@ module.exports = {
   BROWSER_DEBUG_LOG_KEEP_BYTES,
   truncateDebugLogBuffer,
   buildBrowserVisibilityOverrideScript,
+  ST_SURFACE_RETRY_COOLDOWN_MS,
+  shouldSkipStSurfaceRetry,
 };

@@ -971,6 +971,10 @@ impl StudioLiteApp {
                     self.save_profile();
                     self.trigger_test_alert(LiveFeedKind::Follow);
                 }
+                WorkerMsg::ObsSceneFilePicked(path) => {
+                    self.obs_import_selected_path = path;
+                    self.obs_import_status = None;
+                }
                 WorkerMsg::RecordingStarted {
                     stream_id,
                     output_path,
@@ -1386,6 +1390,17 @@ impl StudioLiteApp {
                                 &self.project_root,
                                 &self.profile.live_feed_settings,
                             );
+                        }
+                    }
+                } else if evt == "browser.status" {
+                    let layer_id = data["layerId"].as_str().unwrap_or("").trim();
+                    let st = data["state"].as_str().unwrap_or("");
+                    if !layer_id.is_empty() {
+                        if st == "loading" {
+                            self.browser_loading_layers
+                                .insert(layer_id.to_string(), Instant::now());
+                        } else {
+                            self.browser_loading_layers.remove(layer_id);
                         }
                     }
                 } else if evt == "im.status" {

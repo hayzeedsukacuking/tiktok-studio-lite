@@ -1005,6 +1005,12 @@ function normalizeAecOption(val) {
   return 0;
 }
 
+function clampFinite(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 function buildAudioSettingParam(ch = {}) {
   const param = {
     volume: clampFinite(ch.volume !== undefined ? ch.volume : 1, 0, 2, 1),
@@ -1132,6 +1138,7 @@ module.exports = {
   normalizeAudioOptions,
   normalizeAudioMonitorType,
   normalizeAecOption,
+  clampFinite,
   buildAudioSettingParam,
   buildRecordStreamConfig,
 };

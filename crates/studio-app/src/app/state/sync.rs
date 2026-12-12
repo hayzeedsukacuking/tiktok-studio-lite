@@ -440,6 +440,190 @@ impl StudioLiteApp {
         });
     }
 
+    pub(in crate::app) fn spawn_native_obs_scene_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $obs = Join-Path $env:APPDATA 'obs-studio\\basic\\scenes'; $sl = Join-Path $env:APPDATA 'slobs-client\\SceneCollections'; if (Test-Path $obs) { $d.InitialDirectory = $obs } elseif (Test-Path $sl) { $d.InitialDirectory = $sl }; $d.Filter = 'Scene Collections (*.json;*.overlay)|*.json;*.overlay|OBS / Streamlabs JSON (*.json)|*.json|Streamlabs Overlay (*.overlay)|*.overlay|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::ObsSceneFilePicked(picked));
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn import_obs_scene_collection_from_path(
+        &mut self,
+        path: &Path,
+        replace_scenes: bool,
+    ) -> Result<String, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("Cannot open scene file: {e}"))?;
+        let is_overlay = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("overlay"));
+        let stem_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let cw = self.profile.width as f32;
+        let ch = self.profile.height as f32;
+        let mut make_id = |prefix: &str| next_unique_id(prefix);
+
+        let report = if is_overlay {
+            let safe_stem: String = stem_name
+                .as_deref()
+                .unwrap_or("overlay")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(40)
+                .collect();
+            let extract_dir = self
+                .userdata_dir()
+                .join("imported_overlays")
+                .join(format!("{safe_stem}_{}", now_unix_secs()));
+            if let Err(err) = studio_core::zip_extract::extract_safe_zip_to_dir(path, &extract_dir)
+            {
+                let _ = std::fs::remove_dir_all(&extract_dir);
+                return Err(format!("Failed extracting .overlay package: {err}"));
+            }
+            let config_path = extract_dir.join("config.json");
+            let raw = match std::fs::read_to_string(&config_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&extract_dir);
+                    return Err(format!(
+                        "Streamlabs .overlay package is missing config.json: {e}"
+                    ));
+                }
+            };
+            match parse_scene_collection_with_assets(
+                &raw,
+                cw,
+                ch,
+                &self.catalog,
+                Some(&extract_dir),
+                stem_name.as_deref(),
+                &mut make_id,
+            ) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&extract_dir);
+                    return Err(err);
+                }
+            }
+        } else {
+            if meta.len() > 16 * 1024 * 1024 {
+                return Err("Scene file exceeds 16 MB limit".into());
+            }
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("Failed reading scene file: {e}"))?;
+            let friendly_name = resolve_streamlabs_manifest_name(path).or(stem_name);
+            parse_scene_collection_with_assets(
+                &raw,
+                cw,
+                ch,
+                &self.catalog,
+                path.parent(),
+                friendly_name.as_deref(),
+                &mut make_id,
+            )?
+        };
+        if report.scenes.is_empty() {
+            return Err("Scene collection contains no importable scenes".into());
+        }
+
+        let mut generated_ids: Vec<String> = Vec::new();
+        let mut browser_ids: Vec<String> = Vec::new();
+        for sc in &report.scenes {
+            for layer in &sc.layers {
+                if matches!(layer.kind, LayerKind::Color | LayerKind::Text) {
+                    generated_ids.push(layer.id.clone());
+                } else if layer.kind == LayerKind::Browser {
+                    browser_ids.push(layer.id.clone());
+                }
+            }
+        }
+
+        let scene_count = report.scenes.len();
+        let first_added_idx = if replace_scenes {
+            self.profile.scenes = report.scenes;
+            report
+                .active_scene_index
+                .min(self.profile.scenes.len().saturating_sub(1))
+        } else {
+            let base = self.profile.scenes.len();
+            self.profile.scenes.extend(report.scenes);
+            (base + report.active_scene_index).min(self.profile.scenes.len().saturating_sub(1))
+        };
+
+        for lid in generated_ids {
+            self.regenerate_generated_layer_asset(&lid);
+        }
+        for bid in browser_ids {
+            self.browser_loading_layers.insert(bid, Instant::now());
+        }
+
+        self.profile.active_scene_idx = first_added_idx;
+        self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
+        if !self.studio_mode {
+            self.program_scene_idx = first_added_idx;
+            self.begin_scene_transition(false);
+        }
+        self.history_rebase();
+        self.mark_scene_dirty();
+        if !self.studio_mode {
+            self.trigger_scene_sync();
+        }
+
+        let mut msg = format!(
+            "Imported {} scene(s) and {} source(s) from '{}' ({})",
+            scene_count,
+            report.imported_sources,
+            report.collection_name,
+            report.source_app.label()
+        );
+        if !report.skipped_sources.is_empty() {
+            let preview: Vec<&str> = report
+                .skipped_sources
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let extra = report.skipped_sources.len().saturating_sub(preview.len());
+            if extra > 0 {
+                msg.push_str(&format!(
+                    " (skipped {} unsupported: {}, +{} more)",
+                    report.skipped_sources.len(),
+                    preview.join(", "),
+                    extra
+                ));
+            } else {
+                msg.push_str(&format!(
+                    " (skipped {} unsupported: {})",
+                    report.skipped_sources.len(),
+                    preview.join(", ")
+                ));
+            }
+        }
+        Ok(msg)
+    }
+
     pub(in crate::app) fn apply_orientation(&mut self, portrait: bool) {
         if self.profile.is_portrait == portrait {
             return;

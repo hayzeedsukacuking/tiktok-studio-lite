@@ -1098,6 +1098,8 @@ impl StudioLiteApp {
         if let Some(lid) = refresh_browser_for_layer
             && let Some(client) = self.bridge.clone()
         {
+            self.browser_loading_layers
+                .insert(lid.clone(), Instant::now());
             let tx = self.tx.clone();
             thread::spawn(move || {
                 let res = client.call(
@@ -1133,7 +1135,19 @@ impl StudioLiteApp {
             self.regenerate_generated_layer_asset(&edit_id);
             self.mark_scene_dirty();
         } else if trigger_full_sync {
+            let is_browser = self
+                .active_scene()
+                .layers
+                .iter()
+                .any(|l| l.id == edit_id && l.kind == LayerKind::Browser);
+            if is_browser {
+                self.browser_loading_layers
+                    .insert(edit_id.clone(), Instant::now());
+            }
             self.mark_scene_dirty();
+            if is_browser && !self.studio_mode {
+                self.trigger_scene_sync();
+            }
         } else if let Some(l) = trigger_transform_only {
             self.pending_auto_frame_layers.remove(&l.id);
             self.push_single_layer_transform(&l);
@@ -1160,7 +1174,12 @@ impl StudioLiteApp {
                         } else {
                             layer.payload = json!({ "url": trimmed });
                         }
+                        self.browser_loading_layers
+                            .insert(edit_id.clone(), Instant::now());
                         self.mark_scene_dirty();
+                        if !self.studio_mode {
+                            self.trigger_scene_sync();
+                        }
                     }
                 }
             }

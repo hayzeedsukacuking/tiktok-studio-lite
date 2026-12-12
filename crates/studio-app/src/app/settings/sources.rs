@@ -260,7 +260,6 @@ impl StudioLiteApp {
                         ui.add_space(2.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.add_source_browser_url)
-                                .hint_text("https://sociabuzz.com/... or https://saweria.co/...")
                                 .desired_width(inner_w)
                                 .margin(Margin::symmetric(10, 6)),
                         );
@@ -498,8 +497,15 @@ impl StudioLiteApp {
                         canvas_h: ch,
                     }) {
                         self.active_scene_mut().layers.push(layer);
+                        self.browser_loading_layers
+                            .insert(id.clone(), Instant::now());
                         self.selected_layer_id = Some(id);
+                        self.add_source_browser_url.clear();
+                        self.add_source_browser_css.clear();
                         self.mark_scene_dirty();
+                        if !self.studio_mode {
+                            self.trigger_scene_sync();
+                        }
                         should_close = true;
                     }
                 }
