@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -84,10 +85,13 @@ const {
   deleteBrowserFrameFiles,
   cleanupStaleBrowserFrameFiles,
   normalizeConsoleMessageArgs,
+  BROWSER_DEBUG_LOG_MAX_BYTES,
+  BROWSER_DEBUG_LOG_KEEP_BYTES,
   truncateDebugLogBuffer,
   buildBrowserVisibilityOverrideScript,
   orderVisualIdsTopToBottom,
 } = require('../app/protocol_core.js');
+const createBrowserSourceRuntime = require('../app/runtime/browser_source.js');
 const { ensureProtoJsonPathOrSkip } = require('../test_support/helpers.js');
 
 test('validateBrowserSourceUrl accepts http/https overlay links and rejects unsafe schemes', () => {
@@ -350,4 +354,307 @@ test('redactUrl strips query strings, fragments, and credentials while blocking 
   assert.equal(isAllowedBrowserNavigationUrl('file:///C:/Windows/win.ini'), false);
   assert.equal(isAllowedBrowserNavigationUrl('javascript:void(0)'), false);
   assert.equal(isAllowedBrowserNavigationUrl('ms-msdt:/id'), false);
+});
+
+test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, paint, and shutdown cleanly', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-browser-runtime-'));
+  try {
+    let shuttingDownFlag = false;
+    const sdkCalls = [];
+    const events = [];
+    const createdWindows = [];
+
+    class MockBrowserWindow {
+      constructor(opts) {
+        this.opts = opts;
+        this.destroyed = false;
+        this.loadedUrl = '';
+        this.startPaintingCount = 0;
+        this.insertedCss = [];
+        this.execScripts = [];
+        const wc = new EventEmitter();
+        wc.session = {
+          getUserAgent: () =>
+            'Mozilla/5.0 Chrome/120.0.0.0 Electron/28.0.0 TikTok LIVE Studio/1.41.2 Safari/537.36',
+        };
+        wc.setBackgroundThrottling = () => {};
+        wc.setWindowOpenHandler = (fn) => {
+          this.windowOpenHandler = fn;
+        };
+        wc.getUserAgent = () => wc.session.getUserAgent();
+        wc.setUserAgent = (ua) => {
+          this.userAgent = ua;
+        };
+        wc.setFrameRate = (fps) => {
+          this.frameRate = fps;
+        };
+        wc.setAudioMuted = (muted) => {
+          this.muted = muted;
+        };
+        wc.startPainting = () => {
+          this.startPaintingCount += 1;
+        };
+        wc.executeJavaScript = async (code) => {
+          this.execScripts.push(code);
+          return { before: 'visible', after: 'visible', hidden: false, hasFocus: true };
+        };
+        wc.insertCSS = async (css) => {
+          this.insertedCss.push(css);
+        };
+        wc.getURL = () => this.loadedUrl;
+        wc.capturePage = async () => ({
+          isEmpty: () => false,
+          getSize: () => ({ width: 32, height: 32 }),
+          toBitmap: () => Buffer.alloc(32 * 32 * 4, 255), // initial solid white flash -> should be skipped
+          toPNG: () => Buffer.from('WHITE_SHOULD_SKIP'),
+        });
+        this.webContents = wc;
+        createdWindows.push(this);
+      }
+      isDestroyed() {
+        return this.destroyed;
+      }
+      destroy() {
+        this.destroyed = true;
+      }
+      async loadURL(url) {
+        this.loadedUrl = url;
+      }
+    }
+
+    const subframeScripts = [];
+    const webFrameMain = {
+      fromId: () => ({
+        url: 'https://www.youtube.com/embed/abc?token=topsecret',
+        isDestroyed: () => false,
+        executeJavaScript: async (code) => {
+          subframeScripts.push(code);
+          return { before: 'hidden', after: 'visible', hidden: false, hasFocus: true };
+        },
+      }),
+    };
+
+    const state = { browserWindows: new Map() };
+    const runtime = createBrowserSourceRuntime({
+      BROWSER_DEBUG_LOG_KEEP_BYTES,
+      BROWSER_DEBUG_LOG_MAX_BYTES,
+      BROWSER_PREVIEW_MIN_INTERVAL_MS: 0,
+      BROWSER_SOURCE_PARTITION: 'persist:browser-sources',
+      BrowserWindow: MockBrowserWindow,
+      app: { getName: () => 'TikTok LIVE Studio' },
+      appDir: path.join(__dirname, '..', 'app'),
+      buildBrowserVisibilityOverrideScript,
+      buildVisualUniAttrFromLayer: () => ({}),
+      callMediaSdk: async (method, params) => {
+        sdkCalls.push({ method, params });
+        if (method === 'ls_image.Create') return { visualId: 'vis_browser_1' };
+        return { ok: true };
+      },
+      clampBrowserSourceDimensions,
+      deleteBrowserFrameFiles,
+      fs,
+      isAllowedBrowserNavigationUrl,
+      isShuttingDown: () => shuttingDownFlag,
+      isSolidOpaqueWhiteBgra,
+      normalizeConsoleMessageArgs,
+      path,
+      redactInlineUrls,
+      redactUrl,
+      sanitizeBrowserLayerId,
+      sanitizeBrowserUserAgent,
+      sendEvent: (name, data) => events.push({ name, data }),
+      session: {},
+      state,
+      truncateDebugLogBuffer,
+      userDataDir: tmpRoot,
+      validateBrowserSourceUrl,
+      webFrameMain,
+    });
+
+    const created = await runtime.createBrowserVisualLayer(
+      { id: 'browser_test_1', sourceWidth: 800, sourceHeight: 600, cameraFps: 20 },
+      { url: 'https://sociabuzz.com/pro/tribe/alert1/v3/12345?secret=tok#frag', muted: false, customCss: '' },
+      1920,
+      1080,
+      60
+    );
+    assert.equal(created.visualId, 'vis_browser_1');
+    assert.equal(createdWindows.length, 1);
+    const win = createdWindows[0];
+    assert.equal(win.opts.webPreferences.sandbox, true);
+    assert.equal(win.opts.webPreferences.contextIsolation, true);
+    assert.equal(win.opts.webPreferences.nodeIntegration, false);
+    assert.equal(win.opts.webPreferences.partition, 'persist:browser-sources');
+
+    win.webContents.emit('dom-ready');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(win.startPaintingCount, 1);
+
+    win.webContents.emit('did-frame-finish-load', {}, false, 1, 2);
+    win.webContents.emit('did-finish-load');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(subframeScripts.length, 1);
+    // Initial solid-white capturePage frame should have been skipped (no SetFile yet)
+    assert.equal(sdkCalls.filter((c) => c.method === 'ls_image.SetFile').length, 0);
+
+    // Emit a real non-white overlay paint frame
+    const alertPng = Buffer.from('FAKE_OVERLAY_PNG_PAYLOAD');
+    const transparentBgra = Buffer.alloc(32 * 32 * 4, 0);
+    win.webContents.emit('paint', {}, {}, {
+      isEmpty: () => false,
+      getSize: () => ({ width: 32, height: 32 }),
+      toBitmap: () => transparentBgra,
+      toPNG: () => alertPng,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const setFileCallsBeforeShutdown = sdkCalls.filter((c) => c.method === 'ls_image.SetFile').length;
+    assert.equal(setFileCallsBeforeShutdown, 1);
+    const latestPath = path.join(tmpRoot, 'browser_frames', 'browser_browser_test_1_latest.png');
+    assert.deepEqual(fs.readFileSync(latestPath), alertPng);
+
+    // Debug log must redact query strings & fragments on both main URL and subframe URL
+    const debugLogPath = path.join(tmpRoot, 'browser_frames', 'browser_browser_test_1_debug.log');
+    const debugLog = fs.readFileSync(debugLogPath, 'utf8');
+    assert.equal(debugLog.includes('secret=tok'), false);
+    assert.equal(debugLog.includes('token=topsecret'), false);
+    assert.equal(debugLog.includes('skipped initial solid-white flash'), true);
+    assert.equal(debugLog.includes('paint #1 32x32'), true);
+
+    // Once shuttingDown flips true, all callbacks must cleanly no-op without throwing
+    shuttingDownFlag = true;
+    win.webContents.emit('did-frame-finish-load', {}, false, 1, 2);
+    win.webContents.emit('did-finish-load');
+    win.webContents.emit('paint', {}, {}, {
+      isEmpty: () => false,
+      getSize: () => ({ width: 32, height: 32 }),
+      toBitmap: () => transparentBgra,
+      toPNG: () => Buffer.from('AFTER_SHUTDOWN_SHOULD_NOT_WRITE'),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      sdkCalls.filter((c) => c.method === 'ls_image.SetFile').length,
+      setFileCallsBeforeShutdown
+    );
+
+    runtime.destroyBrowserSource('browser_test_1', { deleteFiles: true });
+    assert.equal(fs.existsSync(latestPath), false);
+    assert.equal(fs.existsSync(debugLogPath), false);
+    assert.equal(events.length, 0);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('bridge.js passes every ctx key required by runtime/* and rpc/* with no undeclared bridge globals', () => {
+  const appDir = path.join(__dirname, '..', 'app');
+  const bridgeSrc = fs.readFileSync(path.join(appDir, 'bridge.js'), 'utf8');
+
+  const extractCtxKeys = (src) => {
+    const m = src.match(/const\s*\{([\s\S]*?)\}\s*=\s*ctx;/);
+    return m ? m[1].split(',').map((s) => s.split(':')[0].trim()).filter(Boolean) : [];
+  };
+
+  const extractPassedKeys = (fnOrVarRegex) => {
+    const m = bridgeSrc.match(fnOrVarRegex);
+    assert.ok(m, `Expected wiring block matching ${fnOrVarRegex} in bridge.js`);
+    return new Set(
+      m[1]
+        .split('\n')
+        .map((line) => line.replace(/\/\/.*$/, '').trim())
+        .filter(Boolean)
+        .map((line) => line.split(':')[0].replace(/,$/, '').trim())
+        .filter(Boolean)
+    );
+  };
+
+  const runtimeChecks = [
+    ['runtime/net_auth.js', /createNetAuthRuntime\(\{([\s\S]*?)\}\);/],
+    ['runtime/live_im.js', /createLiveImRuntime\(\{([\s\S]*?)\}\);/],
+    ['runtime/browser_source.js', /createBrowserSourceRuntime\(\{([\s\S]*?)\}\);/],
+  ];
+  for (const [rel, re] of runtimeChecks) {
+    const src = fs.readFileSync(path.join(appDir, rel), 'utf8');
+    const passed = extractPassedKeys(re);
+    const missing = extractCtxKeys(src).filter((k) => !passed.has(k));
+    assert.deepEqual(missing, [], `${rel} missing ctx keys from bridge.js`);
+  }
+
+  const rpcPassed = extractPassedKeys(/const rpcCtx = \{([\s\S]*?)\};/);
+  for (const f of fs.readdirSync(path.join(appDir, 'rpc'))) {
+    if (!f.endsWith('.js')) continue;
+    const src = fs.readFileSync(path.join(appDir, 'rpc', f), 'utf8');
+    const missing = extractCtxKeys(src).filter((k) => !rpcPassed.has(k));
+    assert.deepEqual(missing, [], `rpc/${f} missing ctx keys from bridge.js rpcCtx`);
+  }
+
+  // Guard against bridge.js module-level bindings accidentally referenced without ctx injection
+  const guardedBridgeSymbols = [
+    'shuttingDown',
+    'net',
+    'tls',
+    'fs',
+    'http',
+    'https',
+    'os',
+    'path',
+    'crypto',
+    'execFile',
+    'electron',
+    'app',
+    'session',
+    'BrowserWindow',
+    'nativeImage',
+    'webFrameMain',
+    'userDataDir',
+    'appDir',
+    'state',
+    'mediaClient',
+    'protoCodec',
+    'sendEvent',
+    'debugBridgeCatch',
+    'callMediaSdk',
+    'destroyBrowserSource',
+    'destroyAllBrowserSources',
+    'createBrowserVisualLayer',
+  ];
+  const moduleFiles = [
+    'runtime/net_auth.js',
+    'runtime/live_im.js',
+    'runtime/browser_source.js',
+    ...fs
+      .readdirSync(path.join(appDir, 'rpc'))
+      .filter((f) => f.endsWith('.js'))
+      .map((f) => `rpc/${f}`),
+  ];
+  for (const rel of moduleFiles) {
+    const src = fs.readFileSync(path.join(appDir, rel), 'utf8');
+    const stripped = src
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/\/\/[^\n]*/g, ' ')
+      .replace(/'(?:\\.|[^'\\])*'/g, "''")
+      .replace(/"(?:\\.|[^"\\])*"/g, '""')
+      .replace(/`(?:\\.|[^`\\])*`/g, '``');
+    const declared = new Set(extractCtxKeys(src));
+    for (const m of stripped.matchAll(
+      /\b(?:const|let|var|async\s+function|function)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+    )) {
+      declared.add(m[1]);
+    }
+    for (const m of stripped.matchAll(/const\s*\{([^{}]+)\}\s*=\s*require\(/g)) {
+      for (const part of m[1].split(',')) {
+        const k = part.split(':').pop().trim().split('=')[0].trim();
+        if (k) declared.add(k);
+      }
+    }
+    const leaked = [];
+    for (const sym of guardedBridgeSymbols) {
+      if (declared.has(sym)) continue;
+      const re = new RegExp(`(?<![.\\w$])${sym}\\b(?!\\s*:)`, 'g');
+      if (re.test(stripped)) {
+        leaked.push(sym);
+      }
+    }
+    assert.deepEqual(leaked, [], `${rel} references bridge.js symbols without ctx injection`);
+  }
 });

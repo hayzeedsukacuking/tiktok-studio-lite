@@ -9,6 +9,7 @@ module.exports = function createLiveImRuntime(ctx) {
     crypto,
     debugBridgeCatch,
     getInstalledStudioVersion,
+    net,
     sendEvent,
     state,
     syncSessionCookiesAcrossDomains,

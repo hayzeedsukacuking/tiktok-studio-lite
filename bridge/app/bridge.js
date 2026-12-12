@@ -170,8 +170,9 @@ for (const [flag, val] of [
     'disable-features',
     'MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess',
   ],
-  ['disk-cache-size', '1048576'],
-  ['media-cache-size', '1048576'],
+  // Keep enough disk cache for Browser Source overlay CDN scripts/fonts/GIFs across cold starts.
+  ['disk-cache-size', '33554432'],
+  ['media-cache-size', '16777216'],
   ['renderer-process-limit', '4'],
 ]) {
   if (val === null) {
@@ -273,6 +274,8 @@ const state = {
   resSocket: null,
 };
 
+let shuttingDown = false;
+
 function sendEvent(eventName, data) {
   if (state.resSocket && !state.resSocket.destroyed) {
     state.resSocket.write(JSON.stringify({ event: eventName, data }) + '\n');
@@ -337,6 +340,7 @@ const { liveIm } = createLiveImRuntime({
   crypto,
   debugBridgeCatch,
   getInstalledStudioVersion,
+  net,
   sendEvent,
   state,
   syncSessionCookiesAcrossDomains,
@@ -1521,6 +1525,7 @@ const {
   deleteBrowserFrameFiles,
   fs,
   isAllowedBrowserNavigationUrl,
+  isShuttingDown: () => shuttingDown,
   isSolidOpaqueWhiteBgra,
   normalizeConsoleMessageArgs,
   path,
@@ -2866,7 +2871,6 @@ rpcHandlers = {
   ...createFeedRpcHandlers(rpcCtx),
 };
 
-let shuttingDown = false;
 async function gracefulShutdown() {
   if (shuttingDown) return;
   shuttingDown = true;

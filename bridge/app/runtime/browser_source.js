@@ -16,6 +16,7 @@ module.exports = function createBrowserSourceRuntime(ctx) {
     deleteBrowserFrameFiles,
     fs,
     isAllowedBrowserNavigationUrl,
+    isShuttingDown,
     isSolidOpaqueWhiteBgra,
     normalizeConsoleMessageArgs,
     path,
@@ -31,6 +32,8 @@ module.exports = function createBrowserSourceRuntime(ctx) {
     validateBrowserSourceUrl,
     webFrameMain,
   } = ctx;
+  const checkShuttingDown =
+    typeof isShuttingDown === 'function' ? isShuttingDown : () => false;
 
 // 1x1 fully transparent PNG RGBA(0,0,0,0) so ls_image.Create succeeds immediately before first browser paint
 const TRANSPARENT_1X1_PNG = Buffer.from(
@@ -236,7 +239,12 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       state.browserWindows.set(clientId, rec);
 
       const writePreviewLatest = (pngBuf) => {
-        if (!pngBuf || pngBuf.length === 0 || shuttingDown || state.browserWindows.get(clientId) !== rec) {
+        if (
+          !pngBuf ||
+          pngBuf.length === 0 ||
+          checkShuttingDown() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
           return;
         }
         const tmpLatest = `${latestPath}.tmp`;
@@ -272,7 +280,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
 
       const minIntervalMs = Math.max(33, Math.floor(1000 / bfps));
       const flushPng = () => {
-        if (shuttingDown || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
+        if (checkShuttingDown() || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
           return;
         }
         const png = rec.pendingPng;
@@ -321,7 +329,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
 
       const enqueueImageFrame = (image, tag) => {
         if (
-          shuttingDown ||
+          checkShuttingDown() ||
           !rec.readyToPaint ||
           state.browserWindows.get(clientId) !== rec ||
           !image ||
@@ -357,7 +365,12 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       };
 
       const enablePaintingOnceReady = () => {
-        if (rec.readyToPaint || shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
+        if (
+          rec.readyToPaint ||
+          checkShuttingDown() ||
+          win.isDestroyed() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
           return;
         }
         rec.readyToPaint = true;
@@ -403,7 +416,12 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         }
       });
       win.webContents.on('did-frame-finish-load', (_e, isMainFrame, frameProcessId, frameRoutingId) => {
-        if (isMainFrame || shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
+        if (
+          isMainFrame ||
+          checkShuttingDown() ||
+          win.isDestroyed() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
           return;
         }
         try {
@@ -438,7 +456,9 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         logDebug(`did-finish-load url=${redactUrl(win.webContents.getURL())}`);
         rec.finishedLoadAt = Date.now();
         enablePaintingOnceReady();
-        if (shuttingDown || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) return;
+        if (checkShuttingDown() || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
+          return;
+        }
         win.webContents
           .capturePage()
           .then((img) => enqueueImageFrame(img, 'capturePage'))

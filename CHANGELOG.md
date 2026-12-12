@@ -2,6 +2,17 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
+## [1.5.1] - 2026-12-12
+
+### Fixed
+- Fixed a critical `v1.5.0` regression in `bridge/app/runtime/browser_source.js` where `shuttingDown` was referenced without being injected via `ctx` from `bridge/app/bridge.js`, causing an uncaught `ReferenceError` on Browser Source `did-finish-load` / `paint`. Hoisted `shuttingDown` and injected `isShuttingDown: () => shuttingDown`.
+- Fixed missing `net` module injection in `createLiveImRuntime` (`bridge/app/runtime/live_im.js`) for non-TLS `ws://` WebSocket fallback.
+- Increased Chromium Browser Source `--disk-cache-size` (32 MB) and `--media-cache-size` (16 MB) so overlay CDN scripts, fonts, and alert GIFs stay cached across cold starts.
+
+### Tests
+- Added an isolated Browser Source runtime lifecycle test covering `dom-ready`, `did-frame-finish-load`, `did-finish-load`, initial white-flash skipping, `paint`, URL redaction, and `shuttingDown` gating without real Electron.
+- Added a static wiring test verifying `bridge.js` supplies every `ctx` key required by `runtime/*.js` and `rpc/*.js` with no undeclared bridge-scoped references.
+
 ## [1.5.0] - 2026-12-12
 
 ### Security
