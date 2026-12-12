@@ -1,0 +1,1476 @@
+use super::*;
+
+impl StudioLiteApp {
+    pub(in crate::app) fn ui_bottom_status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("obs_status_strip")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CHROME)
+                    .inner_margin(Margin::symmetric(10, 0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+
+                    // Real runtime status pill (LIVE / Ready / Starting / Offline)
+                    let bridge_ok = self.bridge.as_ref().is_some_and(|b| b.is_connected());
+                    if self.is_live {
+                        let secs = self.live_started_at.map_or(0, |t| t.elapsed().as_secs());
+                        let live_lbl = format!(
+                            "LIVE {:02}:{:02}:{:02}",
+                            secs / 3600,
+                            (secs % 3600) / 60,
+                            secs % 60
+                        );
+                        let health = link_health(
+                            self.telemetry_bitrate_kbps,
+                            self.profile.bitrate_kbps,
+                            self.health_drop_delta,
+                            self.health_ticks,
+                        );
+                        let (dot, tip) = match health {
+                            LinkHealth::Good => (STATE_EMERALD, "Connection good"),
+                            LinkHealth::Fair => (STATE_AMBER, "Connection unstable"),
+                            LinkHealth::Poor => (STATE_RED, "Connection poor"),
+                            LinkHealth::Unknown => (Color32::WHITE, "Checking connection"),
+                        };
+                        paint_status_pill(
+                            ui,
+                            dot,
+                            ACCENT_CRIMSON,
+                            ACCENT_CRIMSON,
+                            Color32::WHITE,
+                            &live_lbl,
+                        )
+                        .on_hover_text(tip);
+                    } else if bridge_ok
+                        && self.ttnet_ready
+                        && self.metasec_ready
+                        && self.mediasdk_ready
+                    {
+                        paint_status_pill(
+                            ui,
+                            STATE_EMERALD,
+                            Color32::from_rgb(17, 34, 28),
+                            Color32::from_rgb(26, 58, 46),
+                            STATE_EMERALD,
+                            "Ready",
+                        );
+                    } else if self.busy_label.is_some() {
+                        paint_status_pill(
+                            ui,
+                            STATE_AMBER,
+                            Color32::from_rgb(36, 29, 16),
+                            Color32::from_rgb(66, 51, 24),
+                            STATE_AMBER,
+                            "Starting",
+                        );
+                    } else {
+                        paint_status_pill(
+                            ui,
+                            STATE_RED,
+                            Color32::from_rgb(38, 19, 24),
+                            Color32::from_rgb(72, 32, 40),
+                            STATE_RED,
+                            "Offline",
+                        );
+                    }
+
+                    if self.is_recording {
+                        let rsecs = self.record_started_at.map_or(0, |t| t.elapsed().as_secs());
+                        let rec_lbl = format!(
+                            "REC {:02}:{:02}:{:02}",
+                            rsecs / 3600,
+                            (rsecs % 3600) / 60,
+                            rsecs % 60
+                        );
+                        paint_status_pill(
+                            ui,
+                            STATE_RED,
+                            Color32::from_rgb(56, 18, 22),
+                            Color32::from_rgb(120, 32, 38),
+                            Color32::from_rgb(254, 202, 202),
+                            &rec_lbl,
+                        )
+                        .on_hover_text(&self.record_output_path);
+                    }
+
+                    if let Some(busy) = &self.busy_label {
+                        ui.spinner();
+                        ui.label(RichText::new(busy).color(TEXT_MUTED).size(11.0));
+                    }
+
+                    ui.separator();
+
+                    // Segmented 16:9 | 9:16 Aspect Toggle
+                    egui::Frame::new()
+                        .fill(BG_STAGE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DOCK))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::same(2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
+                            let land_sel = !self.profile.is_portrait;
+                            let land_btn = egui::Button::new(
+                                RichText::new("16:9").size(11.0).color(if land_sel {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                            )
+                            .fill(if land_sel {
+                                BG_ROW_SELECTED
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(3));
+                            if ui
+                                .add_enabled(!self.is_live, land_btn)
+                                .on_hover_text("Landscape")
+                                .clicked()
+                            {
+                                self.apply_orientation(false);
+                            }
+
+                            let port_sel = self.profile.is_portrait;
+                            let port_btn = egui::Button::new(
+                                RichText::new("9:16").size(11.0).color(if port_sel {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                            )
+                            .fill(if port_sel {
+                                BG_ROW_SELECTED
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(3));
+                            if ui
+                                .add_enabled(!self.is_live, port_btn)
+                                .on_hover_text("Portrait")
+                                .clicked()
+                            {
+                                self.apply_orientation(true);
+                            }
+                        });
+
+                    if compact_toggle_pill(ui, self.profile.preview_enabled, "Preview")
+                        .on_hover_text("Canvas preview")
+                        .clicked()
+                    {
+                        self.profile.preview_enabled = !self.profile.preview_enabled;
+                        self.save_profile();
+                        if let Some(client) = self.bridge.clone() {
+                            let en = self.profile.preview_enabled;
+                            thread::spawn(move || {
+                                let _ = client.call(
+                                    "mediasdk.setPreviewEnabled",
+                                    json!({ "enabled": en }),
+                                    Duration::from_secs(5),
+                                );
+                            });
+                        }
+                    }
+                    if compact_toggle_pill(ui, self.show_canvas_grid, "Grid")
+                        .on_hover_text("Thirds grid")
+                        .clicked()
+                    {
+                        self.show_canvas_grid = !self.show_canvas_grid;
+                    }
+                    let eco_on = self.profile.eco_mode;
+                    let eco_btn =
+                        egui::Button::new(RichText::new("Eco").size(11.5).color(if eco_on {
+                            STATE_EMERALD
+                        } else {
+                            TEXT_SECONDARY
+                        }))
+                        .fill(if eco_on {
+                            Color32::from_rgb(18, 36, 30)
+                        } else {
+                            BG_CHROME
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if eco_on {
+                                Color32::from_rgb(32, 74, 58)
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add(eco_btn)
+                        .on_hover_text("Eco mode: pause preview while live and cap offline preview")
+                        .clicked()
+                    {
+                        self.profile.eco_mode = !self.profile.eco_mode;
+                        self.save_profile();
+                    }
+                    if compact_toggle_pill(ui, self.profile.show_live_feed, "Feed")
+                        .on_hover_text("Toggle Live Feed (chat, follows, gifts, shares)")
+                        .clicked()
+                    {
+                        self.profile.show_live_feed = !self.profile.show_live_feed;
+                        self.save_profile();
+                    }
+
+                    // Right cluster: Settings icon, Account / Sign In, Telemetry pills
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        if icon_button(ui, ObsIcon::Gear, 26.0, ICON_IDLE, BG_ROW_HOVER, "Settings")
+                            .clicked()
+                        {
+                            self.show_settings_modal = true;
+                        }
+
+                        if self.logged_in {
+                            let handle = format_account_handle(&self.nickname, &self.uid);
+                            let acc_btn = egui::Button::new(
+                                RichText::new(handle)
+                                    .color(TEXT_PRIMARY)
+                                    .strong()
+                                    .size(11.5),
+                            )
+                            .fill(Color32::from_rgb(20, 35, 31))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 68, 56)))
+                            .min_size(Vec2::new(0.0, 22.0));
+                            if ui.add(acc_btn).clicked() {
+                                self.show_account_modal = true;
+                            }
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Sign In")
+                                        .color(Color32::WHITE)
+                                        .strong()
+                                        .size(11.5),
+                                )
+                                .fill(ACCENT_CRIMSON)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(0.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            self.show_account_modal = true;
+                        }
+
+                        ui.separator();
+
+                        paint_telemetry_pill(
+                            ui,
+                            &format!("GPU {:.0}%", self.telemetry_gpu_pct),
+                            TEXT_SECONDARY,
+                        );
+                        paint_telemetry_pill(
+                            ui,
+                            &format!("CPU {:.0}%", self.telemetry_cpu_pct),
+                            TEXT_SECONDARY,
+                        );
+                        let drop_col = if self.telemetry_drops > 0 {
+                            STATE_AMBER
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        paint_telemetry_pill(
+                            ui,
+                            &format!("Drops {}", self.telemetry_drops),
+                            drop_col,
+                        );
+                        let shown_kbps = if self.is_live && self.telemetry_bitrate_kbps > 0.0 {
+                            self.telemetry_bitrate_kbps.round() as i32
+                        } else {
+                            self.profile.bitrate_kbps
+                        };
+                        paint_telemetry_pill(ui, &format!("{shown_kbps} kbps"), TEXT_SECONDARY);
+                        let shown_fps = if self.is_live && self.telemetry_fps > 0.0 {
+                            self.telemetry_fps
+                        } else {
+                            self.profile.fps as f64
+                        };
+                        paint_telemetry_pill(ui, &format!("{shown_fps:.1} FPS"), TEXT_PRIMARY);
+                        if let Some(sync_msg) = &self.stream_sync_status {
+                            paint_telemetry_pill(ui, sync_msg, STATE_AMBER);
+                        } else if self.is_live && self.telemetry_delay_ms >= 800 {
+                            let delay_col = if self.telemetry_delay_ms >= 2500 {
+                                STATE_AMBER
+                            } else {
+                                TEXT_SECONDARY
+                            };
+                            paint_telemetry_pill(
+                                ui,
+                                &format!("Delay {:.1}s", self.telemetry_delay_ms as f64 / 1000.0),
+                                delay_col,
+                            );
+                        }
+                        if self.has_active_boost() && self.boosted_users > 0 {
+                            paint_telemetry_pill(
+                                ui,
+                                &format!("+{} boosted", self.boosted_users),
+                                STATE_EMERALD,
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    pub(in crate::app) fn ui_obs_docks(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("obs_docks_panel")
+            .resizable(true)
+            .default_height(254.0)
+            .min_height(220.0)
+            .max_height(380.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CHROME)
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                let total_rect = ui.available_rect_before_wrap();
+                let gap = 6.0_f32;
+                let avail_w = (total_rect.width() - gap * 4.0).max(560.0);
+                // Exact 5-dock OBS Studio proportions: Scenes, Sources, Audio Mixer, Scene Transitions, Controls
+                let weights: [f32; 5] = [0.145, 0.195, 0.285, 0.155, 0.220];
+                let card_h = total_rect.height().max(182.0);
+                ui.allocate_space(Vec2::new(total_rect.width(), card_h));
+
+                let mut cursor_x = total_rect.min.x;
+                for (col_idx, &wt) in weights.iter().enumerate() {
+                    let max_x = if col_idx == 4 {
+                        total_rect.max.x
+                    } else {
+                        cursor_x + (avail_w * wt).floor()
+                    };
+                    let card_rect = Rect::from_min_max(
+                        Pos2::new(cursor_x, total_rect.min.y),
+                        Pos2::new(max_x, total_rect.min.y + card_h),
+                    );
+                    cursor_x = max_x + gap;
+
+                    ui.painter().rect(
+                        card_rect,
+                        CornerRadius::same(5),
+                        BG_DOCK,
+                        Stroke::new(1.0_f32, BORDER_DOCK),
+                        StrokeKind::Inside,
+                    );
+
+                    let inner_rect = card_rect.shrink(8.0);
+                    let mut card_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner_rect)
+                            .layout(Layout::top_down(Align::LEFT)),
+                    );
+                    match col_idx {
+                        0 => self.ui_dock_scenes(&mut card_ui, inner_rect),
+                        1 => self.ui_dock_sources(&mut card_ui, inner_rect),
+                        2 => self.ui_dock_audio_mixer(&mut card_ui, inner_rect),
+                        3 => self.ui_dock_scene_transitions(&mut card_ui, inner_rect),
+                        _ => self.ui_dock_controls(&mut card_ui, inner_rect),
+                    }
+                }
+            });
+    }
+
+    pub(in crate::app) fn ui_dock_scenes(&mut self, ui: &mut egui::Ui, inner_rect: Rect) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Scenes")
+                    .color(TEXT_PRIMARY)
+                    .strong()
+                    .size(12.5),
+            );
+        });
+
+        let header_line_y = inner_rect.min.y + 22.0;
+        let footer_line_y = (inner_rect.max.y - 32.0).max(header_line_y + 36.0);
+        ui.painter().line_segment(
+            [
+                Pos2::new(inner_rect.min.x, header_line_y),
+                Pos2::new(inner_rect.max.x, header_line_y),
+            ],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(inner_rect.min.x, footer_line_y),
+                Pos2::new(inner_rect.max.x, footer_line_y),
+            ],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+
+        let body_rect = Rect::from_min_max(
+            Pos2::new(inner_rect.min.x, header_line_y + 4.0),
+            Pos2::new(inner_rect.max.x, footer_line_y - 4.0),
+        );
+        let mut switch_to = None;
+        let mut rename_start = None;
+        let mut rename_done = None;
+        let mut duplicate_idx = None;
+        let mut remove_idx = None;
+        let mut move_dir: Option<(usize, isize)> = None;
+        let scene_count = self.profile.scenes.len();
+
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("obs_scenes_scroll")
+            .max_height(body_rect.height())
+            .show(&mut body_ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (idx, scene) in self.profile.scenes.iter().enumerate() {
+                    let is_active = idx == self.profile.active_scene_idx;
+                    let is_program = self.studio_mode && idx == self.program_scene_idx;
+                    if self.scene_rename_idx == Some(idx) {
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 24.0),
+                            Sense::hover(),
+                        );
+                        let edit = ui.put(
+                            row_rect,
+                            egui::TextEdit::singleline(&mut self.scene_rename_buf)
+                                .margin(Margin::symmetric(6, 3))
+                                .font(FontId::proportional(12.0)),
+                        );
+                        if self.scene_rename_needs_focus {
+                            edit.request_focus();
+                            self.scene_rename_needs_focus = false;
+                        } else if edit.lost_focus() {
+                            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            rename_done = Some((idx, !cancel));
+                        }
+                        continue;
+                    }
+                    let (row_rect, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+                    let bg = if is_active {
+                        OBS_BLUE_SELECTED
+                    } else if resp.hovered() {
+                        BG_ROW_HOVER
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(row_rect, CornerRadius::same(3), bg);
+                    if is_program {
+                        ui.painter().circle_filled(
+                            Pos2::new(row_rect.max.x - 8.0, row_rect.center().y),
+                            3.0,
+                            ACCENT_CRIMSON,
+                        );
+                    }
+                    ui.painter().text(
+                        Pos2::new(row_rect.min.x + 8.0, row_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &scene.name,
+                        FontId::proportional(12.0),
+                        if is_active {
+                            Color32::WHITE
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    );
+                    if resp.double_clicked() {
+                        rename_start = Some(idx);
+                    } else if resp.clicked() && !is_active {
+                        switch_to = Some(idx);
+                    }
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(140.0);
+                        if ui.button("Rename").clicked() {
+                            rename_start = Some(idx);
+                            ui.close_menu();
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            duplicate_idx = Some(idx);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(idx > 0, egui::Button::new("Move Up"))
+                            .clicked()
+                        {
+                            move_dir = Some((idx, -1));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(idx + 1 < scene_count, egui::Button::new("Move Down"))
+                            .clicked()
+                        {
+                            move_dir = Some((idx, 1));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(scene_count > 1, egui::Button::new("Remove"))
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+
+        if let Some(new_idx) = switch_to {
+            self.switch_scene(new_idx);
+        }
+        if let Some(idx) = rename_start {
+            self.switch_scene(idx);
+            self.begin_scene_rename(idx);
+        }
+        if let Some((idx, apply)) = rename_done {
+            let new_name = self.scene_rename_buf.trim().to_string();
+            if apply
+                && !new_name.is_empty()
+                && let Some(scene) = self.profile.scenes.get_mut(idx)
+            {
+                scene.name = new_name;
+                self.save_profile();
+            }
+            self.scene_rename_idx = None;
+        }
+        if let Some(idx) = duplicate_idx
+            && let Some(src) = self.profile.scenes.get(idx).cloned()
+        {
+            let mut cloned = src;
+            cloned.id = next_unique_id("scene");
+            cloned.name = format!("{} Copy", cloned.name);
+            for l in &mut cloned.layers {
+                l.id = next_unique_id("layer");
+            }
+            self.profile.scenes.push(cloned);
+            self.profile.active_scene_idx = self.profile.scenes.len() - 1;
+            self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
+            self.mark_scene_dirty();
+        }
+        if let Some((idx, delta)) = move_dir {
+            let target = (idx as isize + delta) as usize;
+            if move_item(&mut self.profile.scenes, idx, target) {
+                if self.profile.active_scene_idx == idx {
+                    self.profile.active_scene_idx = target;
+                }
+                self.save_profile();
+            }
+        }
+        if let Some(idx) = remove_idx {
+            self.pending_confirm = Some(ConfirmAction::RemoveScene(idx));
+        }
+
+        let footer_rect = Rect::from_min_max(
+            Pos2::new(inner_rect.min.x, footer_line_y + 3.0),
+            inner_rect.max,
+        );
+        let mut footer_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(footer_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        footer_ui.spacing_mut().item_spacing.x = 3.0;
+
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Plus,
+            26.0,
+            TEXT_PRIMARY,
+            BG_ROW_HOVER,
+            "Add scene",
+        )
+        .clicked()
+        {
+            let next_n = self.profile.scenes.len() + 1;
+            self.profile.scenes.push(ObsScene {
+                id: next_unique_id("scene"),
+                name: format!("Scene {next_n}"),
+                layers: Vec::new(),
+            });
+            self.profile.active_scene_idx = self.profile.scenes.len() - 1;
+            self.selected_layer_id = None;
+            if !self.studio_mode {
+                self.program_scene_idx = self.profile.active_scene_idx;
+                self.begin_scene_transition(false);
+            }
+            self.mark_scene_dirty();
+        }
+        let can_del = self.profile.scenes.len() > 1;
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Trash,
+            26.0,
+            if can_del { ICON_IDLE } else { TEXT_MUTED },
+            BG_ROW_HOVER,
+            "Remove scene",
+        )
+        .clicked()
+            && can_del
+        {
+            self.pending_confirm = Some(ConfirmAction::RemoveScene(self.profile.active_scene_idx));
+        }
+        let cur_idx = self.profile.active_scene_idx;
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Up,
+            26.0,
+            if cur_idx > 0 { ICON_IDLE } else { TEXT_MUTED },
+            BG_ROW_HOVER,
+            "Move scene up",
+        )
+        .clicked()
+            && cur_idx > 0
+            && move_item(&mut self.profile.scenes, cur_idx, cur_idx - 1)
+        {
+            self.profile.active_scene_idx -= 1;
+            self.save_profile();
+        }
+        let can_down = cur_idx + 1 < self.profile.scenes.len();
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Down,
+            26.0,
+            if can_down { ICON_IDLE } else { TEXT_MUTED },
+            BG_ROW_HOVER,
+            "Move scene down",
+        )
+        .clicked()
+            && can_down
+            && move_item(&mut self.profile.scenes, cur_idx, cur_idx + 1)
+        {
+            self.profile.active_scene_idx += 1;
+            self.save_profile();
+        }
+    }
+
+    pub(in crate::app) fn ui_dock_sources(&mut self, ui: &mut egui::Ui, inner_rect: Rect) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Sources")
+                    .color(TEXT_PRIMARY)
+                    .strong()
+                    .size(12.5),
+            );
+        });
+
+        let header_line_y = inner_rect.min.y + 22.0;
+        let footer_line_y = (inner_rect.max.y - 32.0).max(header_line_y + 36.0);
+        ui.painter().line_segment(
+            [
+                Pos2::new(inner_rect.min.x, header_line_y),
+                Pos2::new(inner_rect.max.x, header_line_y),
+            ],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(inner_rect.min.x, footer_line_y),
+                Pos2::new(inner_rect.max.x, footer_line_y),
+            ],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+
+        let body_rect = Rect::from_min_max(
+            Pos2::new(inner_rect.min.x, header_line_y + 4.0),
+            Pos2::new(inner_rect.max.x, footer_line_y - 4.0),
+        );
+        let mut pending_action: Option<(String, LayerAction)> = None;
+        let mut clicked_select_id = None;
+        let mut drag_start_id: Option<String> = None;
+        let mut drop_slot: Option<usize> = None;
+        let mut toggle_group_collapse: Option<String> = None;
+        let dragging_id = self.source_row_drag.clone();
+        let has_vflt_clip = !self.visual_filter_clipboard.is_empty();
+
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("obs_sources_scroll")
+            .max_height(body_rect.height())
+            .show(&mut body_ui, |ui| {
+                let layers = &self.active_scene().layers;
+                if layers.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("No sources").color(TEXT_MUTED).size(12.0));
+                    return;
+                }
+                let collapsed_groups: HashSet<&str> = layers
+                    .iter()
+                    .filter(|l| l.kind == LayerKind::Group && l.group_collapsed)
+                    .map(|l| l.id.as_str())
+                    .collect();
+
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let len = layers.len();
+                let mut row_rects: Vec<Rect> = Vec::with_capacity(len);
+                for (pos, layer) in layers.iter().enumerate().rev() {
+                    if let Some(gid) = layer.group_id.as_deref()
+                        && collapsed_groups.contains(gid)
+                    {
+                        continue;
+                    }
+                    let is_sel = self.selected_layer_id.as_deref() == Some(layer.id.as_str());
+                    let is_dragged = dragging_id.as_deref() == Some(layer.id.as_str());
+                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 27.0),
+                        Sense::click_and_drag(),
+                    );
+                    row_rects.push(row_rect);
+                    let row_fill = if is_sel {
+                        OBS_BLUE_SELECTED
+                    } else if is_dragged || row_resp.hovered() {
+                        BG_ROW_HOVER
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(row_rect, CornerRadius::same(3), row_fill);
+
+                    let indent = if layer.group_id.is_some() { 16.0 } else { 0.0 };
+                    let icon_col = if is_sel {
+                        Color32::WHITE
+                    } else if layer.visible {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let mut x = row_rect.min.x + 6.0 + indent;
+
+                    if layer.kind == LayerKind::Group {
+                        let chev_rect = Rect::from_min_size(
+                            Pos2::new(x, row_rect.center().y - 7.0),
+                            Vec2::splat(14.0),
+                        );
+                        let chev_resp =
+                            ui.interact(chev_rect, row_resp.id.with("grp_chev"), Sense::click());
+                        paint_icon(
+                            ui.painter(),
+                            chev_rect,
+                            if layer.group_collapsed {
+                                ObsIcon::ChevronRight
+                            } else {
+                                ObsIcon::Down
+                            },
+                            icon_col,
+                        );
+                        if chev_resp.clicked() {
+                            toggle_group_collapse = Some(layer.id.clone());
+                        }
+                        x += 16.0;
+                    }
+
+                    let kind_icon_rect = Rect::from_min_size(
+                        Pos2::new(x, row_rect.center().y - 8.75),
+                        Vec2::splat(17.5),
+                    );
+                    let kind_icon_col = if layer.kind == LayerKind::Color {
+                        Color32::from_rgba_unmultiplied(
+                            layer.color_rgba[0],
+                            layer.color_rgba[1],
+                            layer.color_rgba[2],
+                            255,
+                        )
+                    } else {
+                        icon_col
+                    };
+                    paint_icon(
+                        ui.painter(),
+                        kind_icon_rect,
+                        ObsIcon::for_layer(layer.kind),
+                        kind_icon_col,
+                    );
+                    x += 23.0;
+
+                    // Right-aligned Eye & Lock vector icon buttons (exact OBS Sources dock)
+                    let lock_rect = Rect::from_min_size(
+                        Pos2::new(row_rect.max.x - 25.0, row_rect.center().y - 11.5),
+                        Vec2::splat(23.0),
+                    );
+                    let eye_rect = Rect::from_min_size(
+                        Pos2::new(row_rect.max.x - 50.0, row_rect.center().y - 11.5),
+                        Vec2::splat(23.0),
+                    );
+
+                    let name_clip = Rect::from_min_max(
+                        Pos2::new(x, row_rect.min.y),
+                        Pos2::new((eye_rect.min.x - 4.0).max(x + 12.0), row_rect.max.y),
+                    );
+                    let name_col = if is_sel {
+                        Color32::WHITE
+                    } else if layer.visible {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let galley = ui.painter().layout_no_wrap(
+                        layer_display_name(&layer.name).to_string(),
+                        FontId::proportional(12.0),
+                        name_col,
+                    );
+                    ui.painter().with_clip_rect(name_clip).galley(
+                        Pos2::new(name_clip.min.x, row_rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        name_col,
+                    );
+
+                    let eye_resp = ui
+                        .interact(eye_rect, row_resp.id.with("eye"), Sense::click())
+                        .on_hover_text(if layer.visible {
+                            "Hide (H)"
+                        } else {
+                            "Show (H)"
+                        });
+                    if eye_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(eye_rect, CornerRadius::same(4), BG_SURFACE);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        eye_rect.shrink(2.2),
+                        if layer.visible {
+                            ObsIcon::EyeOpen
+                        } else {
+                            ObsIcon::EyeClosed
+                        },
+                        if layer.visible {
+                            if is_sel { Color32::WHITE } else { TEXT_PRIMARY }
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                    if eye_resp.clicked() {
+                        pending_action = Some((layer.id.clone(), LayerAction::ToggleVisible));
+                    }
+
+                    let lock_resp = ui
+                        .interact(lock_rect, row_resp.id.with("lock"), Sense::click())
+                        .on_hover_text(if layer.locked {
+                            "Unlock (L)"
+                        } else {
+                            "Lock (L)"
+                        });
+                    if lock_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(lock_rect, CornerRadius::same(4), BG_SURFACE);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        lock_rect.shrink(2.2),
+                        if layer.locked {
+                            ObsIcon::LockClosed
+                        } else {
+                            ObsIcon::LockOpen
+                        },
+                        if layer.locked {
+                            STATE_AMBER
+                        } else if is_sel {
+                            Color32::from_rgb(218, 228, 246)
+                        } else {
+                            ICON_IDLE
+                        },
+                    );
+                    if lock_resp.clicked() {
+                        pending_action = Some((layer.id.clone(), LayerAction::ToggleLock));
+                    }
+
+                    if !eye_resp.clicked() && !lock_resp.clicked() {
+                        if row_resp.double_clicked() {
+                            pending_action = Some((layer.id.clone(), LayerAction::Properties));
+                        } else if row_resp.clicked() || row_resp.secondary_clicked() {
+                            clicked_select_id = Some(layer.id.clone());
+                        }
+                        if row_resp.drag_started() {
+                            drag_start_id = Some(layer.id.clone());
+                        }
+                    }
+                    row_resp.context_menu(|ui| {
+                        if let Some(action) =
+                            layer_menu_items(ui, layer, pos + 1 < len, pos > 0, has_vflt_clip)
+                        {
+                            pending_action = Some((layer.id.clone(), action));
+                        }
+                    });
+                }
+
+                if dragging_id.is_some()
+                    && let Some(p) = ui.ctx().pointer_interact_pos()
+                    && let (Some(first), Some(last)) = (row_rects.first(), row_rects.last())
+                {
+                    let slot = row_rects
+                        .iter()
+                        .position(|r| p.y < r.center().y)
+                        .unwrap_or(row_rects.len());
+                    let line_y = if slot < row_rects.len() {
+                        row_rects[slot].min.y - 1.5
+                    } else {
+                        last.max.y + 1.5
+                    };
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(first.min.x, line_y),
+                            Pos2::new(first.max.x, line_y),
+                        ],
+                        Stroke::new(2.0_f32, OBS_BLUE_ACCENT),
+                    );
+                    drop_slot = Some(slot);
+                }
+            });
+
+        if let Some(gid) = toggle_group_collapse
+            && let Some(g) = self
+                .active_scene_mut()
+                .layers
+                .iter_mut()
+                .find(|l| l.id == gid)
+        {
+            g.group_collapsed = !g.group_collapsed;
+            self.save_profile();
+        }
+        if let Some(id) = clicked_select_id {
+            self.selected_layer_id = Some(id);
+        }
+        if let Some(id) = drag_start_id {
+            self.selected_layer_id = Some(id.clone());
+            self.source_row_drag = Some(id);
+        } else if let Some(drag_id) = dragging_id
+            && !ui.input(|i| i.pointer.primary_down())
+        {
+            self.source_row_drag = None;
+            let layers = &mut self.active_scene_mut().layers;
+            let len = layers.len();
+            if let Some(slot) = drop_slot
+                && let Some(from) = layers.iter().position(|l| l.id == drag_id)
+            {
+                let to = display_slot_to_layer_index(from, slot, len);
+                if move_item(layers, from, to) {
+                    self.mark_scene_dirty();
+                }
+            }
+        }
+        if let Some((id, action)) = pending_action {
+            if action != LayerAction::Remove {
+                self.selected_layer_id = Some(id.clone());
+            }
+            self.apply_layer_action(&id, action);
+        }
+
+        let footer_rect = Rect::from_min_max(
+            Pos2::new(inner_rect.min.x, footer_line_y + 3.0),
+            inner_rect.max,
+        );
+        let mut footer_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(footer_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        footer_ui.spacing_mut().item_spacing.x = 3.0;
+
+        // OBS-style `+` popup menu (Ref Image 3)
+        let add_popup_id = Id::new("obs_sources_add_popup");
+        let add_resp = icon_button(
+            &mut footer_ui,
+            ObsIcon::Plus,
+            26.0,
+            TEXT_PRIMARY,
+            BG_ROW_HOVER,
+            "Add source",
+        );
+        if add_resp.clicked() {
+            footer_ui.memory_mut(|m| m.toggle_popup(add_popup_id));
+        }
+        let mut picked_source_choice = None;
+        egui::popup_above_or_below_widget(
+            &footer_ui,
+            add_popup_id,
+            &add_resp,
+            egui::AboveOrBelow::Above,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                picked_source_choice = sources_add_popup_menu(ui);
+            },
+        );
+        if let Some(choice) = picked_source_choice {
+            match choice {
+                AddSourceChoice::Layer(LayerKind::Group) => {
+                    let grp = ObsLayer {
+                        id: next_unique_id("group"),
+                        name: format!(
+                            "Group {}",
+                            self.active_scene()
+                                .layers
+                                .iter()
+                                .filter(|l| l.kind == LayerKind::Group)
+                                .count()
+                                + 1
+                        ),
+                        kind: LayerKind::Group,
+                        ..ObsLayer::default()
+                    };
+                    let id = grp.id.clone();
+                    self.active_scene_mut().layers.push(grp);
+                    self.selected_layer_id = Some(id);
+                    self.save_profile();
+                }
+                AddSourceChoice::Layer(LayerKind::MobileCast) => {
+                    if !self.mobile_cast_installed {
+                        self.settings_tab = SettingsTab::Stream;
+                        self.show_settings_modal = true;
+                    } else {
+                        self.add_source_kind = LayerKind::MobileCast;
+                        self.add_source_idx = 0;
+                        self.add_source_name =
+                            format!("Mobile Cast {}", self.active_scene().layers.len() + 1);
+                        self.show_add_source_modal = true;
+                    }
+                }
+                AddSourceChoice::Layer(kind) => {
+                    self.open_add_source_modal_for(kind);
+                    if matches!(
+                        kind,
+                        LayerKind::Monitor
+                            | LayerKind::Game
+                            | LayerKind::Window
+                            | LayerKind::Camera
+                    ) {
+                        self.refresh_sources_silent();
+                    }
+                }
+                AddSourceChoice::Audio(kind) => {
+                    self.add_audio_kind = kind;
+                    self.add_audio_kind_locked = true;
+                    self.add_audio_idx = 0;
+                    self.add_audio_name = kind.label().to_string();
+                    self.refresh_sources_silent();
+                    self.show_add_audio_modal = true;
+                }
+            }
+        }
+
+        let sel_id = self
+            .selected_layer_id
+            .clone()
+            .filter(|id| self.active_scene().layers.iter().any(|l| &l.id == id));
+        let has_sel = sel_id.is_some();
+        let mut footer_action = None;
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Trash,
+            26.0,
+            if has_sel { ICON_IDLE } else { TEXT_MUTED },
+            BG_ROW_HOVER,
+            "Remove (Del)",
+        )
+        .clicked()
+            && has_sel
+        {
+            footer_action = Some(LayerAction::Remove);
+        }
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Gear,
+            26.0,
+            if has_sel { ICON_IDLE } else { TEXT_MUTED },
+            BG_ROW_HOVER,
+            "Properties",
+        )
+        .clicked()
+            && has_sel
+        {
+            footer_action = Some(LayerAction::Properties);
+        }
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Up,
+            26.0,
+            if has_sel { ICON_IDLE } else { TEXT_MUTED },
+            BG_ROW_HOVER,
+            "Move up",
+        )
+        .clicked()
+            && has_sel
+        {
+            footer_action = Some(LayerAction::MoveUp);
+        }
+        if icon_button(
+            &mut footer_ui,
+            ObsIcon::Down,
+            26.0,
+            if has_sel { ICON_IDLE } else { TEXT_MUTED },
+            BG_ROW_HOVER,
+            "Move down",
+        )
+        .clicked()
+            && has_sel
+        {
+            footer_action = Some(LayerAction::MoveDown);
+        }
+        if let (Some(action), Some(id)) = (footer_action, sel_id) {
+            self.apply_layer_action(&id, action);
+        }
+    }
+
+    pub(in crate::app) fn ui_dock_scene_transitions(
+        &mut self,
+        ui: &mut egui::Ui,
+        inner_rect: Rect,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Scene Transitions")
+                    .color(TEXT_PRIMARY)
+                    .strong()
+                    .size(12.5),
+            );
+        });
+
+        let header_line_y = inner_rect.min.y + 22.0;
+        ui.painter().line_segment(
+            [
+                Pos2::new(inner_rect.min.x, header_line_y),
+                Pos2::new(inner_rect.max.x, header_line_y),
+            ],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+
+        let body_rect = Rect::from_min_max(
+            Pos2::new(inner_rect.min.x, header_line_y + 6.0),
+            inner_rect.max,
+        );
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        body_ui.spacing_mut().item_spacing.y = 6.0;
+        let w = body_rect.width();
+
+        let mut changed = false;
+        egui::ComboBox::from_id_salt("obs_scene_transition_combo")
+            .selected_text(self.profile.transition.kind.label())
+            .width(w)
+            .show_ui(&mut body_ui, |ui| {
+                for kind in SceneTransitionKind::ALL {
+                    if ui
+                        .selectable_value(&mut self.profile.transition.kind, kind, kind.label())
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+
+        body_ui.horizontal(|ui| {
+            ui.label(RichText::new("Duration").color(TEXT_SECONDARY).size(11.5));
+            let is_cut = self.profile.transition.kind == SceneTransitionKind::Cut;
+            let dur_w = (w - 58.0).max(64.0);
+            if ui
+                .add_enabled_ui(!is_cut, |ui| {
+                    ui.add_sized(
+                        [dur_w, 22.0],
+                        egui::DragValue::new(&mut self.profile.transition.duration_ms)
+                            .range(50..=5000)
+                            .speed(25)
+                            .suffix(" ms"),
+                    )
+                })
+                .inner
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        if self.profile.transition.kind == SceneTransitionKind::FadeToColor {
+            body_ui.horizontal(|ui| {
+                ui.label(RichText::new("Color").color(TEXT_SECONDARY).size(11.5));
+                if ui
+                    .color_edit_button_srgba_unmultiplied(&mut self.profile.transition.color)
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+
+        if matches!(
+            self.profile.transition.kind,
+            SceneTransitionKind::Slide | SceneTransitionKind::Swipe
+        ) {
+            let dir_labels = ["Left", "Right", "Up", "Down"];
+            let cur_dir = dir_labels
+                .get(self.profile.transition.direction as usize)
+                .copied()
+                .unwrap_or("Left");
+            body_ui.horizontal(|ui| {
+                ui.label(RichText::new("Direction").color(TEXT_SECONDARY).size(11.5));
+                egui::ComboBox::from_id_salt("obs_trans_dir_combo")
+                    .selected_text(cur_dir)
+                    .width((w - 64.0).max(60.0))
+                    .show_ui(ui, |ui| {
+                        for (i, lbl) in dir_labels.iter().enumerate() {
+                            if ui
+                                .selectable_value(
+                                    &mut self.profile.transition.direction,
+                                    i as i32,
+                                    *lbl,
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+        }
+
+        if changed {
+            self.save_profile();
+            self.apply_scene_transition_to_bridge();
+        }
+    }
+
+    pub(in crate::app) fn ui_dock_controls(&mut self, ui: &mut egui::Ui, inner_rect: Rect) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Controls")
+                    .color(TEXT_PRIMARY)
+                    .strong()
+                    .size(12.5),
+            );
+        });
+
+        let header_line_y = inner_rect.min.y + 22.0;
+        ui.painter().line_segment(
+            [
+                Pos2::new(inner_rect.min.x, header_line_y),
+                Pos2::new(inner_rect.max.x, header_line_y),
+            ],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+
+        let body_rect = Rect::from_min_max(
+            Pos2::new(inner_rect.min.x, header_line_y + 6.0),
+            inner_rect.max,
+        );
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        body_ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
+        let w = body_rect.width();
+        let row_h = 26.0_f32;
+        let pair_gap = 4.0_f32;
+        let half_w = ((w - pair_gap) * 0.5).floor().max(48.0);
+        let right_half_w = (w - half_w - pair_gap).max(48.0);
+
+        // Row 1 (Ref Image 1): [Start Streaming] | [Manage Broadcast]
+        body_ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = pair_gap;
+            ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+            if !self.is_live {
+                let engine_ready = self.bridge.as_ref().is_some_and(|b| b.is_connected());
+                let prog_layers =
+                    flatten_scene_layers(&self.profile.scenes, self.program_scene_idx_safe());
+                let blocker = go_live_blocker(
+                    engine_ready,
+                    self.busy_label.is_some(),
+                    self.logged_in,
+                    &prog_layers,
+                );
+                let btn = egui::Button::new(
+                    RichText::new("Start Streaming")
+                        .color(Color32::WHITE)
+                        .strong()
+                        .size(11.5),
+                )
+                .fill(ACCENT_CRIMSON)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+                let resp = ui
+                    .add_enabled_ui(blocker.is_none(), |ui| ui.add_sized([half_w, row_h], btn))
+                    .inner;
+                if let Some(reason) = blocker {
+                    resp.on_disabled_hover_text(reason);
+                } else if resp.clicked() {
+                    self.start_live_broadcast();
+                }
+            } else {
+                let btn = egui::Button::new(
+                    RichText::new("Stop Streaming")
+                        .color(Color32::WHITE)
+                        .strong()
+                        .size(11.5),
+                )
+                .fill(Color32::from_rgb(56, 20, 28))
+                .stroke(Stroke::new(1.0_f32, ACCENT_CRIMSON))
+                .corner_radius(CornerRadius::same(4));
+                if ui.add_sized([half_w, row_h], btn).clicked() {
+                    self.pending_confirm = Some(ConfirmAction::EndLive);
+                }
+            }
+
+            if ui
+                .add_sized(
+                    [right_half_w, row_h],
+                    egui::Button::new(RichText::new("Manage Broadcast").size(11.5)),
+                )
+                .on_hover_text("Stream title, game category, and boost cards")
+                .clicked()
+            {
+                self.show_manage_broadcast_modal = true;
+                if !self.game_tags_fetched_session || self.profile.cached_game_tags.is_empty() {
+                    self.fetch_game_tags();
+                }
+                if self.logged_in && !self.boost_cards_fetched_session {
+                    self.fetch_boost_cards(false);
+                }
+            }
+        });
+
+        // Row 2 (Ref Image 1): [Start Recording] / [Stop Recording]
+        if !self.is_recording {
+            let can_rec = self.mediasdk_ready && self.busy_label.is_none();
+            if body_ui
+                .add_enabled_ui(can_rec, |ui| {
+                    ui.add_sized(
+                        [w, row_h],
+                        egui::Button::new(RichText::new("Start Recording").size(12.0)),
+                    )
+                })
+                .inner
+                .on_hover_text("Record local video file")
+                .clicked()
+            {
+                self.start_recording();
+            }
+        } else {
+            let btn = egui::Button::new(
+                RichText::new("Stop Recording")
+                    .color(Color32::WHITE)
+                    .strong()
+                    .size(12.0),
+            )
+            .fill(OBS_BLUE_SELECTED)
+            .stroke(Stroke::new(1.0_f32, OBS_BLUE_ACCENT));
+            if body_ui
+                .add_sized([w, row_h], btn)
+                .on_hover_text(&self.record_output_path)
+                .clicked()
+            {
+                self.stop_recording();
+            }
+        }
+
+        // Row 3 (Ref Image 1): [Studio Mode]
+        let studio_btn = if self.studio_mode {
+            egui::Button::new(
+                RichText::new("Studio Mode")
+                    .color(Color32::WHITE)
+                    .strong()
+                    .size(12.0),
+            )
+            .fill(OBS_BLUE_SELECTED)
+            .stroke(Stroke::new(1.0_f32, OBS_BLUE_ACCENT))
+        } else {
+            egui::Button::new(RichText::new("Studio Mode").size(12.0))
+        };
+        if body_ui
+            .add_sized([w, row_h], studio_btn)
+            .on_hover_text("Dual Preview / Program mode")
+            .clicked()
+        {
+            self.studio_mode = !self.studio_mode;
+            if self.studio_mode {
+                self.program_scene_idx = self.profile.active_scene_idx;
+            } else {
+                self.program_scene_idx = self.profile.active_scene_idx;
+                self.mark_scene_dirty();
+            }
+        }
+
+        // Row 4 (Ref Image 1): [Settings]
+        if body_ui
+            .add_sized(
+                [w, row_h],
+                egui::Button::new(RichText::new("Settings").size(12.0)),
+            )
+            .clicked()
+        {
+            self.show_settings_modal = true;
+        }
+
+        // Row 5: compact quick strip [Boost] | [Refresh] | [Account]
+        let tri_gap = 4.0_f32;
+        let tri_w = ((w - tri_gap * 2.0) / 3.0).floor().max(40.0);
+        let tri_last_w = (w - tri_w * 2.0 - tri_gap * 2.0).max(40.0);
+        let boost_count = self.boost_cards.len();
+        let boost_label = if boost_count > 0 {
+            format!("Boost ({boost_count})")
+        } else {
+            "Boost".to_string()
+        };
+        let boost_active = self.has_active_boost();
+
+        body_ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = tri_gap;
+            ui.spacing_mut().button_padding = Vec2::new(3.0, 2.0);
+            let boost_btn = if boost_active {
+                egui::Button::new(
+                    RichText::new(&boost_label)
+                        .color(STATE_EMERALD)
+                        .strong()
+                        .size(11.5),
+                )
+                .fill(Color32::from_rgb(17, 36, 29))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 58, 46)))
+            } else {
+                egui::Button::new(RichText::new(&boost_label).size(11.5))
+            };
+            if ui
+                .add_sized(Vec2::new(tri_w, DOCK_BUTTON_H), boost_btn)
+                .on_hover_text("Boost cards")
+                .clicked()
+            {
+                self.show_boost_cards_modal = true;
+                if self.logged_in && !self.boost_cards_fetched_session {
+                    self.fetch_boost_cards(false);
+                }
+            }
+            if ui
+                .add_enabled_ui(self.busy_label.is_none(), |ui| {
+                    ui.add_sized(
+                        Vec2::new(tri_w, DOCK_BUTTON_H),
+                        egui::Button::new(RichText::new("Refresh").size(11.5)),
+                    )
+                })
+                .inner
+                .on_hover_text("Refresh devices")
+                .clicked()
+            {
+                self.refresh_sources();
+            }
+            if ui
+                .add_sized(
+                    Vec2::new(tri_last_w, DOCK_BUTTON_H),
+                    egui::Button::new(RichText::new("Account").size(11.5)),
+                )
+                .on_hover_text("TikTok account")
+                .clicked()
+            {
+                self.show_account_modal = true;
+            }
+        });
+    }
+}

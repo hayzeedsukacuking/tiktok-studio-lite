@@ -1,0 +1,244 @@
+use super::*;
+
+mod audio;
+mod broadcast;
+mod preferences;
+mod source_edit;
+mod sources;
+
+impl StudioLiteApp {
+    pub(in crate::app) fn ui_modals(&mut self, ctx: &egui::Context) {
+        self.ui_modal_account_and_qr(ctx);
+        self.ui_modal_add_source(ctx);
+        self.ui_modal_edit_source(ctx);
+        self.ui_modal_source_filters(ctx);
+        self.ui_modal_add_audio(ctx);
+        self.ui_modal_edit_audio(ctx);
+        self.ui_modal_audio_filters(ctx);
+        self.ui_modal_advanced_audio_properties(ctx);
+        self.ui_modal_manage_broadcast(ctx);
+        self.ui_modal_boost_cards(ctx);
+        self.ui_modal_confirm(ctx);
+        self.ui_modal_obs_settings(ctx);
+        self.ui_modal_engine_bootstrap(ctx);
+        self.ui_modal_unsupported_runtime(ctx);
+    }
+
+    pub(in crate::app) fn ui_modal_engine_bootstrap(&mut self, ctx: &egui::Context) {
+        if !self.engine_bootstrap_open {
+            return;
+        }
+        let mut open = self.engine_bootstrap_open;
+        let mut trigger_check = false;
+        let mut trigger_install: Option<EngineReleaseInfo> = None;
+        let mut trigger_cancel = false;
+
+        show_studio_modal(
+            ctx,
+            "obs_engine_bootstrap_modal",
+            "TikTok LIVE Engine Setup",
+            Some(ObsIcon::Refresh),
+            440.0,
+            &mut open,
+            |ui, _inner_w| {
+                ui.label(
+                    RichText::new(
+                        "Standalone mode: downloads only the core streaming engine (~279 MB) from TikTok CDN without Chromium UI or AR bloat.",
+                    )
+                    .color(TEXT_SECONDARY)
+                    .size(12.0),
+                );
+                ui.add_space(8.0);
+
+                if let Some(prog) = &self.engine_download_progress {
+                    let frac = if prog.total_bytes > 0 {
+                        (prog.downloaded_bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .text(if prog.files_total > 0 {
+                                format!(
+                                    "{:.0}%  ({}/{})",
+                                    frac * 100.0,
+                                    prog.files_done,
+                                    prog.files_total
+                                )
+                            } else {
+                                prog.stage.clone()
+                            }),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                if !self.engine_status_text.is_empty() {
+                    ui.label(
+                        RichText::new(&self.engine_status_text)
+                            .color(TEXT_PRIMARY)
+                            .size(11.5),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if self.engine_download_inflight {
+                        if ui.button("Cancel").clicked() {
+                            trigger_cancel = true;
+                        }
+                    } else if let Some(info) = &self.engine_update_info
+                        && info.supported
+                    {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Download v{}", info.latest.version))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(OBS_BLUE_SELECTED),
+                            )
+                            .clicked()
+                        {
+                            trigger_install = Some(info.latest.clone());
+                        }
+                    } else if !self.engine_check_inflight && ui.button("Retry").clicked() {
+                        trigger_check = true;
+                    }
+                });
+            },
+        );
+
+        if trigger_cancel {
+            self.engine_download_cancel.store(true, Ordering::SeqCst);
+        }
+        if trigger_check {
+            self.check_engine_updates(true);
+        }
+        if let Some(rel) = trigger_install {
+            self.start_engine_cdn_install(rel, ctx);
+        }
+        self.engine_bootstrap_open = open || self.engine_download_inflight;
+    }
+
+    pub(in crate::app) fn ui_modal_unsupported_runtime(&mut self, ctx: &egui::Context) {
+        if !self.show_unsupported_runtime_modal {
+            return;
+        }
+        let Some(detail) = self.runtime_version_unsupported.clone() else {
+            self.show_unsupported_runtime_modal = false;
+            return;
+        };
+        let detected = read_staged_package_json_version(&self.project_root)
+            .or_else(|| self.engine_version.clone())
+            .unwrap_or_else(|| "unknown".into());
+        let supported = SUPPORTED_RUNTIME_VERSIONS.join(", ");
+        let mut open = self.show_unsupported_runtime_modal;
+        let mut close_clicked = false;
+        show_studio_modal(
+            ctx,
+            "obs_unsupported_runtime_modal",
+            "Unsupported TikTok LIVE Runtime",
+            Some(ObsIcon::Gear),
+            440.0,
+            &mut open,
+            |ui, inner_w| {
+                ui.label(
+                    RichText::new(detail)
+                        .color(Color32::from_rgb(248, 113, 113))
+                        .size(12.5),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Detected version: {detected}"))
+                        .color(TEXT_PRIMARY)
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new(format!("Supported version(s): {supported}"))
+                        .color(TEXT_SECONDARY)
+                        .size(12.0),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Streaming is disabled until a supported TikTok LIVE Studio runtime is staged, to prevent MediaSDK/webcast protocol mismatches.",
+                    )
+                    .color(TEXT_MUTED)
+                    .size(11.5),
+                );
+                modal_footer_sep(ui, inner_w);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if modal_primary_button(ui, "OK", true).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            },
+        );
+        self.show_unsupported_runtime_modal = open && !close_clicked;
+    }
+
+    pub(in crate::app) fn ui_modal_confirm(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_confirm.clone() else {
+            return;
+        };
+        let (question, confirm_lbl) = match &action {
+            ConfirmAction::EndLive => ("End the live stream?".to_string(), "End Live"),
+            ConfirmAction::RemoveScene(idx) => {
+                let Some(scene) = self.profile.scenes.get(*idx) else {
+                    self.pending_confirm = None;
+                    return;
+                };
+                (format!("Remove {}?", scene.name), "Remove")
+            }
+            ConfirmAction::ConsumeBoostCard { .. } => ("Use boost card?".to_string(), "Confirm"),
+        };
+        let mut decided = None;
+        egui::Window::new("Confirm")
+            .id(Id::new("obs_confirm_modal"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(question).color(TEXT_PRIMARY).size(13.0));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let confirm = egui::Button::new(
+                        RichText::new(confirm_lbl).color(Color32::WHITE).strong(),
+                    )
+                    .fill(ACCENT_CRIMSON)
+                    .min_size(Vec2::new(88.0, 28.0));
+                    if ui.add(confirm).clicked() {
+                        decided = Some(true);
+                    }
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 28.0)))
+                        .clicked()
+                    {
+                        decided = Some(false);
+                    }
+                });
+            });
+        match decided {
+            Some(true) => {
+                self.pending_confirm = None;
+                match action {
+                    ConfirmAction::EndLive => {
+                        if self.is_live {
+                            self.stop_live_broadcast();
+                        }
+                    }
+                    ConfirmAction::RemoveScene(idx) => self.remove_scene(idx),
+                    ConfirmAction::ConsumeBoostCard { card_id, task_id } => {
+                        self.consume_boost_card(card_id, task_id);
+                    }
+                }
+            }
+            Some(false) => self.pending_confirm = None,
+            None => {}
+        }
+    }
+}

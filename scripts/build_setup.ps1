@@ -35,11 +35,13 @@ Add-PayloadFile (Join-Path $ProjectRoot "bridge\stage_runtime.ps1") "bridge/stag
 Add-PayloadFile (Join-Path $ProjectRoot "bridge\app\bridge.js") "bridge/app/bridge.js"
 Add-PayloadFile (Join-Path $ProjectRoot "bridge\app\protocol_core.js") "bridge/app/protocol_core.js"
 Add-PayloadFile (Join-Path $ProjectRoot "bridge\app\browser_source_preload.js") "bridge/app/browser_source_preload.js"
-$RpcDir = Join-Path $ProjectRoot "bridge\app\rpc"
-if (Test-Path $RpcDir) {
-    foreach ($f in (Get-ChildItem -Path $RpcDir -Recurse -File)) {
-        $rel = $f.FullName.Substring($ProjectRoot.Length + 1)
-        Add-PayloadFile $f.FullName $rel
+foreach ($sub in @("rpc", "protocol", "runtime")) {
+    $SubDir = Join-Path $ProjectRoot "bridge\app\$sub"
+    if (Test-Path $SubDir) {
+        foreach ($f in (Get-ChildItem -Path $SubDir -Recurse -File)) {
+            $rel = $f.FullName.Substring($ProjectRoot.Length + 1)
+            Add-PayloadFile $f.FullName $rel
+        }
     }
 }
 Add-PayloadFile (Join-Path $ProjectRoot "scripts\extract_mediasdk_proto.js") "scripts/extract_mediasdk_proto.js"

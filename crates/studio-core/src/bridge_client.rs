@@ -477,16 +477,18 @@ pub fn sync_bridge_js_into_runtime(project_root: &Path) {
             let _ = std::fs::copy(src, dst);
         }
     }
-    let rpc_src = project_root.join("bridge").join("app").join("rpc");
-    let rpc_dst = app_dst.join("rpc");
-    if rpc_src.is_dir()
-        && std::fs::create_dir_all(&rpc_dst).is_ok()
-        && let Ok(entries) = std::fs::read_dir(&rpc_src)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                let _ = std::fs::copy(&p, rpc_dst.join(entry.file_name()));
+    for subdir in ["rpc", "protocol", "runtime"] {
+        let sub_src = project_root.join("bridge").join("app").join(subdir);
+        let sub_dst = app_dst.join(subdir);
+        if sub_src.is_dir()
+            && std::fs::create_dir_all(&sub_dst).is_ok()
+            && let Ok(entries) = std::fs::read_dir(&sub_src)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = std::fs::copy(&p, sub_dst.join(entry.file_name()));
+                }
             }
         }
     }
