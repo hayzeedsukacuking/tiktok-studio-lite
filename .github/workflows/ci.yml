@@ -103,7 +103,8 @@ jobs:
 
   security-audit:
     name: Dependency Security Audit
-    runs-on: windows-latest
+    # EmbarkStudios/cargo-deny-action is a Linux container action; npm audit + Cargo.lock check need no Windows SDK.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

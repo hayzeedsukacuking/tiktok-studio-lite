@@ -33,13 +33,16 @@ jobs:
           .\scripts\build_setup.ps1
 
       - name: Optional Authenticode code signing
-        if: ${{ secrets.WINDOWS_SIGN_CERT_PFX_B64 != '' && secrets.WINDOWS_SIGN_CERT_PASSWORD != '' }}
         shell: pwsh
         env:
           SIGN_CERT_B64: ${{ secrets.WINDOWS_SIGN_CERT_PFX_B64 }}
           SIGN_CERT_PASS: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
           SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGN_CERT_B64) -or [string]::IsNullOrWhiteSpace($env:SIGN_CERT_PASS)) {
+            Write-Host "No Authenticode signing secret configured; skipping optional signing."
+            exit 0
+          }
           $exe = Resolve-Path "target/release/TikTok-LIVE-Studio-Lite-Setup.exe"
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
             Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
