@@ -1,5 +1,6 @@
 param(
-    [string]$OutExe = ""
+    [string]$OutExe = "",
+    [switch]$SkipNpmCi
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,6 +9,15 @@ Set-Location $ProjectRoot
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+}
+
+if (-not $SkipNpmCi) {
+    Write-Host "[0/3] Installing production-only bridge Node dependencies (npm ci --omit=dev)..."
+    Push-Location (Join-Path $ProjectRoot "bridge\app")
+    npm ci --omit=dev
+    $npmEc = $LASTEXITCODE
+    Pop-Location
+    if ($npmEc -ne 0) { exit $npmEc }
 }
 
 Write-Host "[1/3] Building tiktok-studio-lite.exe (release)..."
@@ -50,6 +60,11 @@ $NodeMods = Join-Path $ProjectRoot "bridge\app\node_modules"
 if (Test-Path $NodeMods) {
     foreach ($f in (Get-ChildItem -Path $NodeMods -Recurse -File)) {
         $rel = $f.FullName.Substring($ProjectRoot.Length + 1)
+        $normRel = $rel -replace '\\', '/'
+        # Pack only runtime JS/JSON files needed by protobufjs; skip docs, sourcemaps, TS types, tests, and .bin shims
+        if ($normRel -match '(^|/)\.bin/|/tests?/|/docs?/|/cli/|\.(md|markdown|txt|map|d\.ts|ts|yml|yaml|tgz)$') {
+            continue
+        }
         Add-PayloadFile $f.FullName $rel
     }
 }

@@ -24,27 +24,45 @@ Lightweight Rust desktop client with an OBS layout powered by TikTok's official 
 
 *Measured: official TikTok LIVE Studio 1.41.2 vs Studio Lite 1.0.0 (see image footnote for hardware)*
 
+## Supported TikTok LIVE Studio Runtime
+
+This release targets **TikTok LIVE Studio `1.41.2`** (Windows x64). On startup and before engine updates, Studio Lite checks the staged runtime version against `SUPPORTED_RUNTIME_VERSIONS` (`1.41.2`) and blocks going LIVE on mismatched protocol versions rather than risking MediaSDK/webcast errors.
+
 ## Mobile Casting (Optional)
 
-iOS and Android screen casting (wireless AirPlay/Android Wireless and wired USB) is an optional add-on in **Settings → Stream**. Enabling it downloads an additional ~6.5 MB pack from TikTok's official CDN (MD5-verified). For wired USB casting, the **Install USB Driver (1x)** button verifies the bundled driver installer's MD5 and Authenticode signature before installing the USB driver once with Windows administrator permission (UAC), so subsequent launches do not prompt for admin.
+iOS and Android screen casting (wireless AirPlay/Android Wireless and wired USB) is an optional add-on in **Settings → Stream**. Enabling it downloads an additional ~6.5 MB pack from TikTok's official CDN (verified with both in-archive MD5 and Windows Authenticode before commit). For wired USB casting, the **Install USB Driver (1x)** button re-verifies the bundled driver installer's recorded MD5 and Authenticode signature before installing the USB driver once with Windows administrator permission (UAC), so subsequent launches do not prompt for admin.
 
 ## Installation
 
-1. Download **`TikTok-LIVE-Studio-Lite-Setup.exe`** from **Releases**.
+1. Download **`TikTok-LIVE-Studio-Lite-Setup.exe`** (and verify against **`SHA256SUMS.txt`**) from **Releases**.
 2. Run the installer, choose the install folder and shortcuts, and click **Install Now**.
 3. Open **TikTok LIVE Studio Lite** from Start Menu or Desktop, sign in, and go LIVE.
 
 *(Requirements: Windows 10/11 64-bit.)*
 
+## Troubleshooting
+
+- **Browser Source overlay (SociaBuzz / Saweria / Mediashare) does not trigger or stays blank**:
+  - Verify the URL uses `https://` (non-HTTP schemes are blocked by design).
+  - Click **Refresh Cache** in the Browser Source properties panel and trigger a test alert.
+  - Inspect `.userdata/browser_frames/browser_<layer_id>_debug.log` (URL query tokens are automatically redacted).
+- **"Streaming engine failed to connect" on startup**:
+  - Close any running official TikTok LIVE Studio instance or leftover `MediaSDK_Server.exe` process, then relaunch Studio Lite.
+- **Engine download rejected by Authenticode / integrity check**:
+  - Studio Lite verifies every downloaded `.exe` and `.dll` with MD5 and Windows Authenticode (`WinVerifyTrust`) before running or committing files. Ensure Windows Root Certificates are up to date and retry the download on a clean network connection.
+- **USB Mobile Casting driver fails integrity check**:
+  - Reinstall the optional Mobile Casting add-on in **Settings → Stream** so fresh MD5 and Authenticode signer records are written to `.mobile_cast_installed`.
+
 ## Build from Source
 
-Requires Rust (`cargo`) and Node.js 20+:
+Requires Rust `1.88+` (`cargo`, Edition 2024) and Node.js `20+`:
 
 ```powershell
 Set-Location tiktok-studio-lite
-Push-Location bridge\app; npm ci; Pop-Location
 .\scripts\build_setup.ps1
 ```
+
+For contributor workflow and test commands, see **[CONTRIBUTING.md](./CONTRIBUTING.md)** and **[SECURITY.md](./SECURITY.md)**.
 
 ## License
 

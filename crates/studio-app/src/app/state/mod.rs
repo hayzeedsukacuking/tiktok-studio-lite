@@ -310,6 +310,50 @@ pub(in crate::app) fn format_account_handle(nickname: &str, uid: &str) -> String
 }
 
 pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String> {
+    // When no staged `.runtime` or official TikTok LIVE Studio installation exists (for example,
+    // on a clean CI runner), run an offline self-check verifying bridge scripts, core algorithm
+    // crates, and OBS profile round-trip without requiring proprietary runtime binaries.
+    let has_runtime = is_standalone_runtime_ready(project_root)
+        || studio_core::bridge_client::resolve_tiktok_install_dir().is_ok();
+    if !has_runtime {
+        for rel in [
+            "bridge/app/bridge.js",
+            "bridge/app/protocol_core.js",
+            "bridge/app/browser_source_preload.js",
+            "bridge/app/rpc/auth.js",
+            "bridge/app/protocol/ipc_browser.js",
+            "bridge/app/runtime/browser_source.js",
+            "scripts/extract_mediasdk_proto.js",
+        ] {
+            let p = project_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !p.is_file() {
+                return Err(format!("Offline self-check missing required file: {rel}"));
+            }
+        }
+        let rec = recommend_profile(6_000_000.0, false)?;
+        let prof_json = serde_json::to_string(&ObsProfile::default())
+            .map_err(|e| format!("Profile serialization failed: {e}"))?;
+        let _: ObsProfile = serde_json::from_str(&prof_json)
+            .map_err(|e| format!("Profile deserialization failed: {e}"))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "mode": "offline",
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "supportedRuntimes": SUPPORTED_RUNTIME_VERSIONS,
+                "recommendedSampleProfile": {
+                    "width": rec.width,
+                    "height": rec.height,
+                    "fps": rec.fps,
+                    "bitrateKbps": rec.bitrate_kbps,
+                },
+            }))
+            .unwrap_or_default()
+        );
+        return Ok(());
+    }
+
     let client = BridgeClient::spawn_official_headless(project_root)?;
     let ping = client.call("bridge.ping", json!({}), Duration::from_secs(10))?;
     if !ping["pong"].as_bool().unwrap_or(false) {
