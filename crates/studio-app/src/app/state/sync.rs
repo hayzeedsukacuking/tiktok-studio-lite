@@ -1,0 +1,867 @@
+use super::*;
+
+// Arm the worker one frame early rather than waiting for the first UI repaint
+// after the deadline. Don't hold an Eco Mode job (and its scene) for hundreds of ms.
+fn preview_tick(last: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let due = last + interval;
+    if now < last || (now < due && interval > Duration::from_millis(16)) {
+        return None;
+    }
+    Some(if now.saturating_duration_since(due) < interval / 2 {
+        due
+    } else {
+        now
+    })
+}
+
+#[test]
+fn early_repaints_and_late_frames_do_not_shift_every_following_preview() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    let at = |n| start + ms(n);
+    let armed = preview_tick(start, at(6), ms(16)).unwrap();
+    assert_eq!(armed, at(16));
+    assert_eq!(preview_tick(armed, at(10), ms(16)), None);
+    let tick = preview_tick(start, at(19), ms(16)).unwrap();
+    assert_eq!(preview_tick(tick, at(32), ms(16)), Some(at(32)));
+    let resumed = preview_tick(tick, at(300), ms(16)).unwrap();
+    assert_eq!(preview_tick(resumed, at(301), ms(16)), Some(at(316)));
+    assert_eq!(preview_tick(start, at(6), ms(200)), None);
+}
+
+fn media_picker_path(bytes: &[u8]) -> Result<Option<&str>, String> {
+    let path = std::str::from_utf8(bytes)
+        .map_err(|_| "The media picker returned an invalid UTF-8 path.".to_string())?
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+    if path.contains(['\r', '\n', '\0']) {
+        return Err("The media picker did not return a single file path.".into());
+    }
+    Ok(Some(path))
+}
+
+#[test]
+fn media_picker_preserves_unicode_and_distinguishes_cancel_from_invalid_output() {
+    for path in [
+        r"C:\動画 & 音楽\L'été [1].mp4",
+        r"\\server\共享\clip #2.mov",
+    ] {
+        let output = format!("\u{feff}{path}\r\n");
+        assert_eq!(media_picker_path(output.as_bytes()).unwrap(), Some(path));
+    }
+    assert_eq!(media_picker_path(b"").unwrap(), None);
+    assert_eq!(media_picker_path(b" \r\n").unwrap(), None);
+    assert!(media_picker_path(b"a.mp4\r\nb.mp4").is_err());
+    assert!(media_picker_path(b"C:\\bad\xff.mp4").is_err());
+}
+
+impl StudioLiteApp {
+    pub(in crate::app) fn populate_defaults_if_first_run(&mut self) {
+        let mut changed = false;
+
+        let all_scenes_empty = self.profile.scenes.iter().all(|s| s.layers.is_empty());
+        if all_scenes_empty && let Some(mon) = self.catalog.monitors.first().cloned() {
+            let layer = self.layer_from_candidate(mon, "");
+            let id = layer.id.clone();
+            self.active_scene_mut().layers.push(layer);
+            self.selected_layer_id = Some(id);
+            self.history_rebase();
+            changed = true;
+        } else if self.selected_layer_id.is_none() {
+            self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
+        }
+
+        if self.profile.audio_channels.is_empty() {
+            self.profile.audio_channels = default_initial_audio_channels();
+            self.profile.audio_default_migrated = true;
+            changed = true;
+        } else if migrate_audio_defaults(&mut self.profile) {
+            changed = true;
+        }
+
+        if changed {
+            self.save_profile();
+        }
+        self.scene_dirty = true;
+    }
+
+    pub(in crate::app) fn trigger_scene_sync(&mut self) {
+        // HardwareLoaded issues the first sync after listSources initializes MediaSDK.
+        if !self.mediasdk_ready {
+            return;
+        }
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        if self.sync_inflight.swap(true, Ordering::SeqCst) {
+            // Studio Mode does not auto-sync ordinary edits. Remember an explicit
+            // transition separately and send the newest scene after completion.
+            self.scene_sync_pending = true;
+            return;
+        }
+        self.scene_sync_pending = false;
+        self.scene_dirty = false;
+        self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+        if !self.studio_mode || self.program_scene_idx_safe() == self.profile.active_scene_idx {
+            self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+        }
+        self.last_scene_sync = Instant::now();
+
+        let width = self.profile.width;
+        let height = self.profile.height;
+        let fps = self.profile.fps;
+        let preview_enabled = self.profile.preview_enabled;
+        let prog_idx = self.program_scene_idx_safe();
+        let prog_scene_id = self
+            .profile
+            .scenes
+            .get(prog_idx)
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| format!("scene_{prog_idx}"));
+        let transition_json = self.transition_bridge_json();
+        let flat_layers = self.available_layers(prog_idx);
+        let layers_json: Vec<Value> = flat_layers.iter().map(ObsLayer::to_bridge_json).collect();
+        let audios_json: Vec<Value> = self
+            .profile
+            .audio_channels
+            .iter()
+            .map(ObsAudioChannel::to_bridge_json)
+            .collect();
+
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let native_windows = native_capture_candidates(&layers_json);
+            let res = client.call(
+                "mediasdk.syncObsScene",
+                json!({
+                    "sceneId": prog_scene_id,
+                    "nativeWindows": native_windows,
+                    "transition": transition_json,
+                    "width": width,
+                    "height": height,
+                    "fps": fps,
+                    "previewEnabled": preview_enabled,
+                    "layers": layers_json,
+                    "audioChannels": audios_json,
+                }),
+                Duration::from_secs(30),
+            );
+            let result = res
+                .map(|mut raw| {
+                    optimize_bridge_response_pids(&raw);
+                    let waiting = raw
+                        .get_mut("waitingWindows")
+                        .and_then(Value::as_array_mut)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    SyncedScene {
+                        layers: parse_synced_layers(&raw),
+                        waiting,
+                        surface: raw
+                            .get_mut("previewSurface")
+                            .and_then(|value| serde_json::from_value(value.take()).ok()),
+                    }
+                })
+                .map_err(|err| format!("Scene sync failed: {err}"));
+            // Only the UI releases sync_inflight, after receiving this result.
+            let _ = tx.send(WorkerMsg::SceneSynced(result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(in crate::app) fn push_single_layer_transform(&self, layer: &ObsLayer) {
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        let id = layer.id.clone();
+        let layer_json = layer.to_bridge_json();
+        thread::spawn(move || {
+            let _ = client.call(
+                "mediasdk.updateLayerTransform",
+                json!({ "id": id, "layer": layer_json }),
+                Duration::from_secs(5),
+            );
+        });
+    }
+
+    pub(in crate::app) fn push_single_audio_channel(&self, ch: &ObsAudioChannel) {
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        let payload = json!({
+            "id": ch.id,
+            "volume": ch.volume,
+            "muted": ch.muted,
+            "syncOffsetMs": ch.sync_offset_ms,
+            "mono": ch.mono,
+            "ansOption": ch.ans_option,
+            "agcOption": ch.agc_option,
+            "aecOption": ch.aec_option,
+            "balance": ch.balance,
+            "monitorType": ch.monitor_type,
+        });
+        thread::spawn(move || {
+            let _ = client.call(
+                "mediasdk.updateAudioChannel",
+                payload,
+                Duration::from_secs(5),
+            );
+        });
+    }
+
+    fn check_capture_windows(&mut self, ctx: &egui::Context) {
+        if !self.mediasdk_ready
+            || self.window_probe_inflight
+            || self.sync_inflight.load(Ordering::SeqCst)
+            || self.active_drag.is_some()
+            || (self.studio_mode && self.scene_dirty)
+            || (self.waiting_windows.is_empty() && self.preview_windows.is_empty())
+        {
+            return;
+        }
+        let interval = Duration::from_secs(2);
+        let remaining = interval.saturating_sub(self.last_window_check.elapsed());
+        if !remaining.is_zero() {
+            ctx.request_repaint_after(remaining);
+            return;
+        }
+        self.last_window_check = Instant::now();
+        ctx.request_repaint_after(interval);
+        if self
+            .preview_windows
+            .values()
+            .any(|&(hwnd, pid)| pid == 0 || crate::win_preview::window_owner(hwnd) != pid)
+        {
+            self.trigger_scene_sync();
+            return;
+        }
+        if self.waiting_windows.is_empty() {
+            return;
+        }
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        let waiting = self.waiting_windows.clone();
+        let generation = self.program_scene_gen;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.window_probe_inflight = true;
+        thread::spawn(move || {
+            let found = client
+                .call(
+                    "mediasdk.probeWindows",
+                    json!({
+                        "waitingWindows": waiting.as_ref(),
+                        "nativeWindows": crate::win_preview::capture_windows(),
+                    }),
+                    Duration::from_secs(5),
+                )
+                .is_ok_and(|raw| raw["found"] == true);
+            let _ = tx.send(WorkerMsg::WindowsProbed { generation, found });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(in crate::app) fn tick_live_preview_and_audio_meters(
+        &mut self,
+        ctx: &egui::Context,
+        cadence: RuntimeCadence,
+    ) {
+        if let Some(peaks_ms) = cadence.peaks_interval_ms
+            && self.last_peaks_tick.elapsed() >= Duration::from_millis(peaks_ms)
+            && let Some(client) = self.bridge.clone()
+            && !self.peaks_inflight.swap(true, Ordering::SeqCst)
+        {
+            self.last_peaks_tick = Instant::now();
+            if self.peaks_worker_tx.try_send(client).is_err() {
+                self.peaks_inflight.store(false, Ordering::SeqCst);
+            }
+        }
+
+        if self.last_slideshow_tick.elapsed() >= Duration::from_secs(1) {
+            self.last_slideshow_tick = Instant::now();
+            let mut advanced = false;
+            for scene in &mut self.profile.scenes {
+                for layer in &mut scene.layers {
+                    if layer.kind == LayerKind::ImageSlideshow
+                        && layer.visible
+                        && layer.slideshow_paths.len() > 1
+                    {
+                        let interval = layer.slideshow_interval_sec.max(1.0);
+                        let tick_bucket = (now_unix_secs() as f32 / interval).floor() as usize;
+                        let target_idx = if layer.slideshow_loop {
+                            tick_bucket % layer.slideshow_paths.len()
+                        } else {
+                            tick_bucket.min(layer.slideshow_paths.len() - 1)
+                        };
+                        if target_idx != layer.slideshow_index {
+                            layer.slideshow_index = target_idx;
+                            layer.image_path = layer.slideshow_paths[target_idx].clone();
+                            advanced = true;
+                        }
+                    }
+                }
+            }
+            if advanced {
+                self.scene_dirty = true;
+            }
+        }
+
+        self.check_capture_windows(ctx);
+
+        if self.scene_dirty
+            && !self.studio_mode
+            && self.active_drag.is_none()
+            && !self.sync_inflight.load(Ordering::SeqCst)
+        {
+            let delay = Duration::from_millis(250).saturating_sub(self.last_scene_sync.elapsed());
+            if delay.is_zero() {
+                self.trigger_scene_sync();
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
+
+        let is_dragging = self.active_drag.is_some();
+        if let Some(preview_ms) = cadence.preview_interval_ms {
+            let interval = Duration::from_millis(if is_dragging { 16 } else { preview_ms });
+            let now = Instant::now();
+            let Some(tick) = preview_tick(self.last_preview_tick, now, interval) else {
+                let wake = if now < self.last_preview_tick {
+                    self.last_preview_tick
+                } else {
+                    self.last_preview_tick + interval
+                };
+                ctx.request_repaint_after(wake - now);
+                return;
+            };
+            self.last_preview_tick = tick;
+            // Wake at capture start so the UI can prepare the next scene while GDI
+            // is busy, rather than adding a UI round trip after every completed frame.
+            if tick > now {
+                ctx.request_repaint_after(tick - now);
+            }
+            let cw = self.profile.width;
+            let ch = self.profile.height;
+            let target_phys_size = effective_preview_target_size(
+                self.last_stage_phys_size,
+                cw,
+                ch,
+                cadence.max_preview_dim,
+            );
+            let active = self.profile.active_scene_idx;
+            let program_idx = self.program_scene_idx_safe();
+            let mut layers = self.available_layers(active);
+            let mut program = if !self.studio_mode {
+                ProgramPreview::Single
+            } else if program_idx != active {
+                ProgramPreview::Separate(self.available_layers(program_idx))
+            } else if self.scene_dirty {
+                // Preview edits have not been transitioned to the on-air canvas.
+                ProgramPreview::OnAirOnly
+            } else {
+                ProgramPreview::Shared
+            };
+            let remote_ready = self.mediasdk_ready
+                && self.scene_synced_once
+                && (self.studio_mode || !self.scene_dirty)
+                && !self.sync_inflight.load(Ordering::SeqCst);
+            let client_opt = if remote_ready {
+                // Only the program scene has been resolved by the bridge. Never persist
+                // transient HWNDs or apply them to a different Studio Mode preview.
+                let resolved = match &mut program {
+                    ProgramPreview::Single | ProgramPreview::Shared => &mut layers[..],
+                    ProgramPreview::Separate(program_layers) => &mut program_layers[..],
+                    ProgramPreview::OnAirOnly => &mut [],
+                };
+                for layer in resolved {
+                    if matches!(layer.kind, LayerKind::Game | LayerKind::Window) {
+                        if let Some(&(hwnd, pid)) = self.preview_windows.get(&layer.id) {
+                            layer.payload["hwnd"] = Value::from(hwnd);
+                            layer.payload["pid"] = Value::from(pid);
+                        } else {
+                            layer.visible = false;
+                        }
+                    }
+                }
+                self.bridge.clone()
+            } else {
+                None
+            };
+            let job = PreviewJob {
+                capture_at: tick,
+                preview_gen: self.preview_scene_gen,
+                program_gen: self.program_scene_gen,
+                canvas_w: cw,
+                canvas_h: ch,
+                target_phys_size,
+                surface: self.preview_surface,
+                userdata_dir: self.userdata_dir(),
+                layers,
+                program,
+                awaiting_scene: self.mediasdk_ready
+                    && (self.sync_inflight.load(Ordering::SeqCst) || self.scene_dirty),
+                allow_mediasdk_snapshot: cadence.allow_mediasdk_snapshot,
+                fast_scale: cadence.fast_preview_scale || is_dragging,
+                is_dragging,
+                client_opt,
+            };
+            self.preview_worker.submit(job);
+        } else {
+            self.preview_worker.pause();
+        }
+    }
+
+    pub(in crate::app) fn refresh_sources(&mut self) {
+        let Some(client) = self.bridge.clone() else {
+            self.error_banner = Some("Studio is still starting.".into());
+            return;
+        };
+        self.busy_label = Some("Scanning devices...".into());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            match client.call("mediasdk.listSources", json!({}), Duration::from_secs(35)) {
+                Ok(src) => {
+                    optimize_bridge_response_pids(&src);
+                    let mut catalog = parse_hardware_catalog(&src);
+                    augment_catalog_with_win32_windows(&mut catalog);
+                    let _ = tx.send(WorkerMsg::HardwareLoaded(Box::new(catalog)));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(format!("Device scan failed: {e}")));
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn refresh_sources_silent(&mut self) {
+        // Immediately pick up newly opened/minimized Win32 windows on frame 1
+        augment_catalog_with_win32_windows(&mut self.catalog);
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Ok(src) = client.call("mediasdk.listSources", json!({}), Duration::from_secs(20))
+            {
+                optimize_bridge_response_pids(&src);
+                let mut catalog = parse_hardware_catalog(&src);
+                augment_catalog_with_win32_windows(&mut catalog);
+                let _ = tx.send(WorkerMsg::HardwareLoaded(Box::new(catalog)));
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_media_picker(&self, for_edit_layer_id: Option<String>) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let ps_cmd = r#"
+                $ErrorActionPreference = 'Stop'
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                Add-Type -AssemblyName System.Windows.Forms
+                $d = New-Object System.Windows.Forms.OpenFileDialog
+                $d.Filter = 'Media (*.mp4;*.mkv;*.mov;*.webm;*.flv;*.gif;*.mp3;*.wav)|*.mp4;*.mkv;*.mov;*.webm;*.flv;*.gif;*.mp3;*.wav|All (*.*)|*.*'
+                if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.FileName) }
+            "#;
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            let picked = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+                .map_err(|err| format!("Could not open the media picker: {err}"))
+                .and_then(|out| {
+                    if !out.status.success() {
+                        return Err(format!(
+                            "Media picker failed: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                    media_picker_path(&out.stdout).map(|path| path.map(str::to_owned))
+                });
+            let msg = match picked {
+                Ok(Some(path)) => WorkerMsg::MediaFilePicked {
+                    for_edit_layer_id,
+                    path,
+                },
+                Ok(None) => return,
+                Err(err) => WorkerMsg::Error(err),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_slideshow_picker(&self, layer_id: String) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; $d.Filter = 'Images (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg'; if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }";
+            let mut cmd = Command::new("powershell");
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if !paths.is_empty() {
+                    let _ = tx.send(WorkerMsg::SlideshowImagesPicked { layer_id, paths });
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_lut_picker(&self, layer_id: String, filter_id: String) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'LUT (*.cube;*.png)|*.cube;*.png|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new("powershell");
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::LutFilePicked {
+                        layer_id,
+                        filter_id,
+                        path: picked,
+                    });
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_record_folder_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+            let mut cmd = Command::new("powershell");
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::RecordFolderPicked(picked));
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_scenes_export_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'Scenes JSON (*.json)|*.json|All (*.*)|*.*'; $d.DefaultExt = 'json'; $d.FileName = 'scenes_export.json'; $d.Title = 'Export Scenes'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new("powershell");
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::ExportScenesPicked(picked));
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_image_picker(&self, for_edit_layer_id: Option<String>) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new("powershell");
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::ImageFilePicked {
+                        for_edit_layer_id,
+                        path: picked,
+                    });
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_sound_picker(&self, kind: LiveFeedKind) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Audio (*.wav;*.mp3;*.m4a;*.wma)|*.wav;*.mp3;*.m4a;*.wma'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::AlertSoundPicked { kind, path: picked });
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_alert_bg_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::AlertBgImagePicked(picked));
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn spawn_native_obs_scene_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $obs = Join-Path $env:APPDATA 'obs-studio\\basic\\scenes'; $sl = Join-Path $env:APPDATA 'slobs-client\\SceneCollections'; if (Test-Path $obs) { $d.InitialDirectory = $obs } elseif (Test-Path $sl) { $d.InitialDirectory = $sl }; $d.Filter = 'Scene Collections (*.json;*.overlay)|*.json;*.overlay|OBS / Streamlabs JSON (*.json)|*.json|Streamlabs Overlay (*.overlay)|*.overlay|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::ObsSceneFilePicked(picked));
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn import_obs_scene_collection_from_path(
+        &mut self,
+        path: &Path,
+        replace_scenes: bool,
+    ) -> Result<String, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("Cannot open scene file: {e}"))?;
+        let is_overlay = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("overlay"));
+        let stem_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let cw = self.profile.width as f32;
+        let ch = self.profile.height as f32;
+        let mut make_id = |prefix: &str| next_unique_id(prefix);
+
+        let report = if is_overlay {
+            let safe_stem: String = stem_name
+                .as_deref()
+                .unwrap_or("overlay")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(40)
+                .collect();
+            let extract_dir = self
+                .userdata_dir()
+                .join("imported_overlays")
+                .join(format!("{safe_stem}_{}", now_unix_secs()));
+            if let Err(err) = studio_core::zip_extract::extract_safe_zip_to_dir(path, &extract_dir)
+            {
+                let _ = std::fs::remove_dir_all(&extract_dir);
+                return Err(format!("Failed extracting .overlay package: {err}"));
+            }
+            let config_path = extract_dir.join("config.json");
+            let raw = match std::fs::read_to_string(&config_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&extract_dir);
+                    return Err(format!(
+                        "Streamlabs .overlay package is missing config.json: {e}"
+                    ));
+                }
+            };
+            match parse_scene_collection_with_assets(
+                &raw,
+                cw,
+                ch,
+                &self.catalog,
+                Some(&extract_dir),
+                stem_name.as_deref(),
+                &mut make_id,
+            ) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&extract_dir);
+                    return Err(err);
+                }
+            }
+        } else {
+            if meta.len() > 16 * 1024 * 1024 {
+                return Err("Scene file exceeds 16 MB limit".into());
+            }
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("Failed reading scene file: {e}"))?;
+            let friendly_name = resolve_streamlabs_manifest_name(path).or(stem_name);
+            parse_scene_collection_with_assets(
+                &raw,
+                cw,
+                ch,
+                &self.catalog,
+                path.parent(),
+                friendly_name.as_deref(),
+                &mut make_id,
+            )?
+        };
+        if report.scenes.is_empty() {
+            return Err("Scene collection contains no importable scenes".into());
+        }
+
+        let mut generated_ids: Vec<String> = Vec::new();
+        let mut browser_ids: Vec<String> = Vec::new();
+        for sc in &report.scenes {
+            for layer in &sc.layers {
+                if matches!(layer.kind, LayerKind::Color | LayerKind::Text) {
+                    generated_ids.push(layer.id.clone());
+                } else if layer.kind == LayerKind::Browser {
+                    browser_ids.push(layer.id.clone());
+                }
+            }
+        }
+
+        let scene_count = report.scenes.len();
+        let first_added_idx = if replace_scenes {
+            self.profile.scenes = report.scenes;
+            report
+                .active_scene_index
+                .min(self.profile.scenes.len().saturating_sub(1))
+        } else {
+            let base = self.profile.scenes.len();
+            self.profile.scenes.extend(report.scenes);
+            (base + report.active_scene_index).min(self.profile.scenes.len().saturating_sub(1))
+        };
+
+        for lid in generated_ids {
+            self.regenerate_generated_layer_asset(&lid);
+        }
+        for bid in browser_ids {
+            self.browser_loading_layers.insert(bid, Instant::now());
+        }
+
+        self.profile.active_scene_idx = first_added_idx;
+        self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
+        if replace_scenes {
+            self.history.clear();
+        }
+        if !self.studio_mode || replace_scenes {
+            self.program_scene_idx = first_added_idx;
+            self.begin_scene_transition(self.studio_mode);
+        }
+        self.history_rebase();
+        self.mark_scene_dirty();
+        if !self.studio_mode || replace_scenes {
+            self.trigger_scene_sync();
+        }
+
+        let mut msg = format!(
+            "Imported {} scene(s) and {} source(s) from '{}' ({})",
+            scene_count,
+            report.imported_sources,
+            report.collection_name,
+            report.source_app.label()
+        );
+        if !report.skipped_sources.is_empty() {
+            let preview: Vec<&str> = report
+                .skipped_sources
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let extra = report.skipped_sources.len().saturating_sub(preview.len());
+            if extra > 0 {
+                msg.push_str(&format!(
+                    " (skipped {} unsupported: {}, +{} more)",
+                    report.skipped_sources.len(),
+                    preview.join(", "),
+                    extra
+                ));
+            } else {
+                msg.push_str(&format!(
+                    " (skipped {} unsupported: {})",
+                    report.skipped_sources.len(),
+                    preview.join(", ")
+                ));
+            }
+        }
+        Ok(msg)
+    }
+
+    pub(in crate::app) fn can_resize_canvas(&self) -> bool {
+        !self.is_live && !self.is_recording && self.busy_label.is_none()
+    }
+
+    pub(in crate::app) fn apply_canvas_size(&mut self, width: i32, height: i32) {
+        let old_size = (self.profile.width, self.profile.height);
+        // Every scene shares this canvas, so its size and orientation cannot change on air.
+        if (width, height) != old_size && !self.can_resize_canvas() {
+            self.error_banner =
+                Some("Stop streaming and recording before changing the canvas size.".into());
+            return;
+        }
+        if !self.profile.allows_canvas_size(width, height) {
+            self.error_banner = Some(
+                "Orientation is locked. Turn off Lock Orientation in Settings > Video to switch between landscape and portrait."
+                    .into(),
+            );
+            return;
+        }
+        let resized = self.profile.resize_canvas(width, height);
+        if resized {
+            self.last_stage_phys_size = None;
+            self.resize_scene_history(old_size);
+        }
+        self.mark_scene_dirty();
+        if resized && self.studio_mode {
+            self.trigger_scene_sync();
+        }
+    }
+
+    pub(in crate::app) fn apply_speedtest_recommendation(&mut self) {
+        let bps = self.profile.probe_upload_mbps * 1_000_000.0;
+        match recommend_profile(bps, self.profile.is_portrait) {
+            Ok(prof) => {
+                self.profile.fps = prof.fps;
+                self.profile.bitrate_kbps = prof.bitrate_kbps;
+                self.apply_canvas_size(prof.width, prof.height);
+            }
+            Err(e) => {
+                self.error_banner = Some(e);
+            }
+        }
+    }
+}
